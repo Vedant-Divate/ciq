@@ -113,7 +113,7 @@ export function AppWorkspacePage() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
       <a
         href="#workspace-main"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-blue-700 focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-none"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-[#171717] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-none"
       >
         Skip to workspace content
       </a>

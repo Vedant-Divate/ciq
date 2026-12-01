@@ -254,10 +254,13 @@ dist/assets/index-*.js   307.45 kB │ gzip: 92.48 kB
 ```
 
 Screenshots of `/` and `/app` were captured in the in-app browser; both show
-the synthetic-demo label and the read-only/no-auto-fix notice. The rendered
-style is a light blue-gray SaaS shell (Plus Jakarta Sans + JetBrains Mono),
-functionally correct but visually generic; design-direction comparison is
-recorded separately by the human.
+the synthetic-demo label and the read-only/no-auto-fix notice. The original
+export's generic light blue-gray styling was then restyled with Vercel design
+tokens (ADR-0006): ink `#171717` primary buttons, `Inter` + `JetBrains Mono`,
+hairline `#ebebeb` dividers, and semantic status colours always paired with
+text labels. The hero mesh gradient documented by the source design was omitted
+to keep the triage console restrained. Routes, fixtures, read-only copy and
+the API contract were not changed; all checks were re-run after the restyle.
 
 ## Security / privacy checks
 
@@ -275,6 +278,7 @@ recorded separately by the human.
 - [ADR-0003 — AI Studio ZIP export workflow](decisions/ADR-0003-two-workspace-frontend.md)
 - [ADR-0004 — GitHub permissions and spike scope](decisions/ADR-0004-github-permissions.md)
 - [ADR-0005 — PostgreSQL and Redis development choices](decisions/ADR-0005-postgres-redis.md)
+- [ADR-0006 — Frontend visual direction (Vercel design tokens)](decisions/ADR-0006-frontend-visual-direction.md)
 - [Open questions and provisional behaviors](questions.md) — remaining hard blocker: Q-01/Q-02 (real App and webhook). Q-06 (frontend ZIP) is resolved.
 
 ## Commits

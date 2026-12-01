@@ -108,7 +108,7 @@ export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
           <Link
             to="/app"
             onClick={onClose}
-            className="inline-flex min-h-10 items-center justify-center rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-10 items-center justify-center rounded-lg bg-[#171717] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-black focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
           >
             Open demo
           </Link>
