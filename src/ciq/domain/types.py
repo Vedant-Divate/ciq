@@ -176,52 +176,70 @@ class RunDiagnosisState(BaseModel):
 # Normal forward sequence plus documented error branches.
 # Terminal states map to an empty frozenset.
 _INGESTION_TRANSITIONS: dict[IngestionState, frozenset[IngestionState]] = {
-    IngestionState.RECEIVED: {
-        IngestionState.QUEUED,
-        IngestionState.IGNORED,
-    },
-    IngestionState.QUEUED: {
-        IngestionState.FETCHING_METADATA,
-        IngestionState.FAILED,
-    },
-    IngestionState.FETCHING_METADATA: {
-        IngestionState.FETCHING_LOGS,
-        IngestionState.PERMISSION_REQUIRED,
-        IngestionState.RATE_LIMITED,
-        IngestionState.FAILED,
-    },
-    IngestionState.FETCHING_LOGS: {
-        IngestionState.REDACTING,
-        IngestionState.LOGS_UNAVAILABLE,
-        IngestionState.PERMISSION_REQUIRED,
-        IngestionState.RATE_LIMITED,
-        IngestionState.FAILED,
-    },
-    IngestionState.REDACTING: {
-        IngestionState.PARSING,
-        IngestionState.LOGS_UNAVAILABLE,
-        IngestionState.FAILED,
-    },
-    IngestionState.PARSING: {
-        IngestionState.RETRIEVING,
-        IngestionState.LOGS_UNAVAILABLE,
-        IngestionState.FAILED,
-    },
-    IngestionState.RETRIEVING: {
-        IngestionState.DIAGNOSING,
-        IngestionState.LOGS_UNAVAILABLE,
-        IngestionState.MODEL_UNAVAILABLE,
-        IngestionState.FAILED,
-    },
-    IngestionState.DIAGNOSING: {
-        IngestionState.VALIDATING_EVIDENCE,
-        IngestionState.MODEL_UNAVAILABLE,
-        IngestionState.FAILED,
-    },
-    IngestionState.VALIDATING_EVIDENCE: {
-        IngestionState.COMPLETE,
-        IngestionState.FAILED,
-    },
+    IngestionState.RECEIVED: frozenset(
+        {
+            IngestionState.QUEUED,
+            IngestionState.IGNORED,
+        }
+    ),
+    IngestionState.QUEUED: frozenset(
+        {
+            IngestionState.FETCHING_METADATA,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.FETCHING_METADATA: frozenset(
+        {
+            IngestionState.FETCHING_LOGS,
+            IngestionState.PERMISSION_REQUIRED,
+            IngestionState.RATE_LIMITED,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.FETCHING_LOGS: frozenset(
+        {
+            IngestionState.REDACTING,
+            IngestionState.LOGS_UNAVAILABLE,
+            IngestionState.PERMISSION_REQUIRED,
+            IngestionState.RATE_LIMITED,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.REDACTING: frozenset(
+        {
+            IngestionState.PARSING,
+            IngestionState.LOGS_UNAVAILABLE,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.PARSING: frozenset(
+        {
+            IngestionState.RETRIEVING,
+            IngestionState.LOGS_UNAVAILABLE,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.RETRIEVING: frozenset(
+        {
+            IngestionState.DIAGNOSING,
+            IngestionState.LOGS_UNAVAILABLE,
+            IngestionState.MODEL_UNAVAILABLE,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.DIAGNOSING: frozenset(
+        {
+            IngestionState.VALIDATING_EVIDENCE,
+            IngestionState.MODEL_UNAVAILABLE,
+            IngestionState.FAILED,
+        }
+    ),
+    IngestionState.VALIDATING_EVIDENCE: frozenset(
+        {
+            IngestionState.COMPLETE,
+            IngestionState.FAILED,
+        }
+    ),
     # Terminal states: no outgoing transitions.
     IngestionState.COMPLETE: frozenset(),
     IngestionState.IGNORED: frozenset(),

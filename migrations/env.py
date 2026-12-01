@@ -1,6 +1,7 @@
 """Alembic environment for CIQ.
 
-Phase 0 has no domain tables; Phase 1 supplies target metadata.
+Phase 0 baseline migration exists; Phase 1 supplies target metadata from
+``ciq.persistence.models.Base``.
 """
 
 from __future__ import annotations
@@ -11,12 +12,12 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from ciq.config import get_settings
+from ciq.persistence.models import Base
 
 config = context.config
 config.set_main_option("sqlalchemy.url", get_settings().database_url)
 
-# Phase 1 will replace this with the declarative metadata.
-target_metadata = None
+target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
