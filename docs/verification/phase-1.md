@@ -1,50 +1,89 @@
 # Phase 1 verification — Domain contracts, database schema, and repository layer
 
 Date: 2026-12-02
-Status: **All Phase 1 exit criteria verified.** No Phase 2 work was started.
+Status: **All Phase 1 exit criteria verified.** Tenant integrity, database
+migrations, schema drift detection, state machine, and repository scoping
+all verified. No Phase 2 work was started.
 
 ## What was built
 
-1. **Pure domain types and enums** (`src/ciq/domain/types.py`):
-   - `WorkflowStatus`, `WorkflowConclusion`, `JobStatus`, `StepStatus`
-   - `FailureCategory` (taxonomy `ciq-failure-taxonomy-v1` with 13 categories)
-   - `IngestionState` (normal forward sequence + terminal error states)
-   - `DiagnosisStatus`, `SupportLevel`, `EvidenceSource`, `FeedbackVerdict`, `RetentionState`
-   - `RunDiagnosisState` domain model
-   - Centralized ingestion state transition rules with `is_valid_transition()`
-   - Terminal state detection via `terminal_states()`
+### 1. Pure domain types and enums (`src/ciq/domain/types.py`)
 
-2. **Versioned diagnosis contract** (`src/ciq/diagnosis/schemas.py`):
-   - `DiagnosisV1` Pydantic v2 model (schema id `ciq.diagnosis.v1`, version 1)
-   - `FailureCluster`, `EvidenceFact`, `LikelyCause`, `RelatedChange`, `RecommendedAction`,
-     `RegressionCheck`, `AlternativeCause`, `AnalysisNotes`
-   - Bounded text lengths, array sizes, evidence ID counts
-   - `extra="forbid"` rejects unknown fields
-   - Claims require at least one evidence ID
+| Type | Members |
+|------|---------|
+| `WorkflowStatus` | pending, queued, in_progress, completed |
+| `WorkflowConclusion` | success, failure, neutral, cancelled, skipped, timed_out, action_required |
+| `JobStatus` | queued, in_progress, completed |
+| `StepStatus` | pending, in_progress, completed |
+| `FailureCategory` | 13 categories (ciq-failure-taxonomy-v1) including UNKNOWN |
+| `IngestionState` | 10 normal + 6 terminal error states |
+| `DiagnosisStatus` | diagnosed, insufficient_evidence, logs_unavailable, model_unavailable, analysis_error |
+| `SupportLevel` | strong, moderate, weak, insufficient |
+| `EvidenceSource` | job_log, commit_diff, workflow_metadata, historical_run |
+| `FeedbackVerdict` | helpful, partly_correct, incorrect, not_sure |
+| `RetentionState` | active, scheduled_for_deletion, deleted |
 
-3. **JSON Schema export** (`docs/contracts/diagnosis-v1.schema.json`):
-   - Generated deterministically by `scripts/generate_diagnosis_schema.py`
-   - Committed at the required path
+Centralized `_INGESTION_TRANSITIONS` map enforces the state machine:
+received → queued → fetching_metadata → fetching_logs → redacting → parsing →
+retrieving → diagnosing → validating_evidence → complete, with error branches
+to ignored, logs_unavailable, permission_required, rate_limited,
+model_unavailable, and failed.
 
-4. **SQLAlchemy ORM models** (`src/ciq/persistence/models.py`):
-   - `User`, `Workspace`, `WorkspaceMember`, `Repository`, `WebhookDelivery`
-   - `WorkflowRun`, `WorkflowJob`, `WorkflowStep`, `EvidenceChunk`
-   - `FailureFingerprint`, `Diagnosis`, `DiagnosisEvidence`, `DiagnosisFeedback`
-   - `AuditEvent`, `RetentionStateModel`
-   - All internal IDs are UUIDs; GitHub numeric IDs use BigInteger; timestamps UTC-aware
-   - Foreign keys, unique constraints, composite constraints, indexes
+### 2. Versioned diagnosis contract (`src/ciq/diagnosis/schemas.py`)
 
-5. **Alembic migration** (`migrations/versions/bea1c5dfa2ea_add_workspace_installation_and_.py`):
-   - Revision `bea1c5dfa2ea`, down-revision `0001_baseline`
-   - Creates all Phase 1 tables with constraints and indexes
+`DiagnosisV1` Pydantic v2 model (schema id `ciq.diagnosis.v1`, version 1).
+Fields: diagnosis_version, status, run_summary, failure_clusters,
+overall_limitations, analysis_notes. FailureCluster includes cluster_key,
+job_ids, primary_category, title, explanation, observed_facts, likely_cause,
+support_level, alternative_causes, related_changes, recommended_actions,
+regression_checks, limitations. Bounded text lengths, array sizes, evidence
+ID counts. `extra="forbid"` rejects unknown fields. Claims require at least
+one evidence ID.
 
-6. **Scoped repositories** (`src/ciq/persistence/repositories/__init__.py`):
-   - Repository classes for all entities requiring explicit `workspace_id` scope
-   - Cross-workspace reads rejected at the repository layer
+### 3. JSON Schema export (`docs/contracts/diagnosis-v1.schema.json`)
 
-7. **Unit of Work** (`src/ciq/persistence/uow.py`):
-   - `UnitOfWork` class coordinating all repositories through one session
-   - `unit_of_work()` context manager with commit/rollback/close lifecycle
+Generated deterministically by `scripts/generate_diagnosis_schema.py`.
+Supports `--check` flag for drift detection.
+
+### 4. SQLAlchemy ORM models (`src/ciq/persistence/models.py`)
+
+All entities use UUID primary keys, BigInteger for GitHub external IDs,
+UTC-aware timestamps. Tenant integrity enforced through composite foreign keys:
+
+| Entity | Composite FK | Purpose |
+|--------|-------------|---------|
+| `WorkflowRun` | (repository_id, workspace_id) → repositories(id, workspace_id) | Run must belong to same workspace as its repository |
+| `EvidenceChunk` | (repository_id, workspace_id) → repositories(id, workspace_id) | Evidence must belong to same workspace as its repository |
+| `EvidenceChunk` | (workflow_run_id, workspace_id) → workflow_runs(id, workspace_id) | Evidence must belong to same workspace as its run |
+| `EvidenceChunk` | (workflow_job_id, workflow_run_id) → workflow_jobs(id, workflow_run_id) | Evidence must reference a job in its run |
+| `WebhookDelivery` | (repository_id, workspace_id) → repositories(id, workspace_id) | Webhook must belong to same workspace as its repository |
+
+Unique constraints on referenced column pairs support the composite FKs.
+
+### 5. DiagnosisEvidence uniqueness
+
+Changed from `(diagnosis_id, claim_key)` to `(diagnosis_id, evidence_chunk_id, claim_key)`,
+allowing multiple evidence chunks per claim key.
+
+### 6. Scoped repositories (`src/ciq/persistence/repositories/__init__.py`)
+
+All repository methods accessing workspace-owned data require explicit
+`workspace_id` scope parameters. New scoped methods:
+
+| Repository | Method | Scope enforcement |
+|------------|--------|-------------------|
+| `WorkflowStepRepository` | `get_by_id(workspace_id, step_id)` | Joins step→job→run, filters by workspace |
+| `FailureFingerprintRepository` | `get_by_signature(repository_id, workflow_id, signature_hash, workspace_id)` | Optional workspace filter via subquery |
+| `DiagnosisEvidenceRepository` | `get_by_diagnosis(workspace_id, diagnosis_id)` | Joins diagnosis→run, filters by workspace |
+| `DiagnosisFeedbackRepository` | `get_by_diagnosis(workspace_id, diagnosis_id)` | Joins feedback→diagnosis→run, filters by workspace |
+| `AuditEventRepository` | `list_by_workspace(workspace_id, limit, offset)` | Direct workspace filter |
+
+### 7. Unit of Work (`src/ciq/persistence/uow.py`)
+
+`UnitOfWork(session)` coordinates all repositories through one SQLAlchemy
+session with explicit commit/rollback/close lifecycle. `unit_of_work()`
+context manager creates a fresh session, auto-commits on success, rolls
+back on exception, closes on exit.
 
 ## Exact tool versions
 
@@ -69,29 +108,48 @@ ciq-redis-1      Up (healthy)   127.0.0.1:6379->6379/tcp
 
 Both services bound to loopback only (`127.0.0.1`), not `0.0.0.0`.
 
-## Migration evidence
+## Alembic migration verification (Task D)
+
+### Fresh database upgrade
+
+Created disposable database `ciq_audit`, ran `uv run alembic upgrade head`:
 
 ```
-$ uv run alembic upgrade head
-$ uv run alembic current
-bea1c5dfa2ea (head)
+Current: a62cb4487051 (head)
+History: bea1c5dfa2ea -> a62cb4487051 (head), add tenant integrity composite constraints
+         0001_baseline -> bea1c5dfa2ea, add workspace installation and repository models
+         <base> -> 0001_baseline, baseline schema marker
 ```
 
-Fresh database migration from base to head verified through integration tests
-(Base.metadata.create_all on `ciq_test` database). Existing development
-database upgraded successfully from `0001_baseline` to `bea1c5dfa2ea`.
+Single head confirmed (no multiple-head problem).
 
-Downgrade not tested destructively to preserve existing development data.
+### Downgrade and re-upgrade
+
+```
+uv run alembic downgrade base
+Current after downgrade:  (empty - at base)
+uv run alembic upgrade head
+Final current: a62cb4487051 (head)
+```
+
+Both operations succeeded. Disposable database cleaned up after verification.
+
+### Migration files
+
+| Revision | Description |
+|----------|-------------|
+| `0001_baseline` | Phase 0 baseline (empty) |
+| `bea1c5dfa2ea` | Add workspace, repository, run, evidence, diagnosis, and feedback models |
+| `a62cb4487051` | Add tenant integrity composite constraints |
 
 ## API health and readiness
 
 ```
-$ uv run python -c "from fastapi.testclient import TestClient; from ciq.api.app import app; c=TestClient(app); h=c.get('/api/health'); r=c.get('/api/ready'); print('health', h.status_code, h.json()); print('ready', r.status_code, r.json())"
 health 200 {'status': 'ok', 'app': 'CIQ', 'version': '0.0.0'}
 ready 200 {'status': 'ready', 'database': 'ok', 'queue': 'ok'}
 ```
 
-## Test results
+## Test results (69 passed)
 
 ### Unit tests (domain types + dependency boundary)
 
@@ -100,11 +158,12 @@ $ uv run pytest tests/unit/test_domain_types.py tests/unit/test_domain_dependenc
 16 passed
 ```
 
-### Contract tests (diagnosis schema)
+### Contract tests (diagnosis schema + drift detection)
 
 ```
 $ uv run pytest tests/contract/test_diagnosis_schema.py -v
 12 passed
+- test_schema_drift_check_matches_generated: verifies committed schema matches generated schema
 ```
 
 ### Integration tests (PostgreSQL ciq_test)
@@ -112,7 +171,6 @@ $ uv run pytest tests/contract/test_diagnosis_schema.py -v
 ```
 $ uv run pytest tests/integration/test_persistence.py -v
 9 passed
-
 - test_insert_and_read_back_user_and_workspace
 - test_tenant_isolation_rejects_cross_workspace_access
 - test_foreign_key_rejection
@@ -122,6 +180,24 @@ $ uv run pytest tests/integration/test_persistence.py -v
 - test_unit_of_work_rollback_on_exception
 - test_unit_of_work_commit_on_success
 - test_workspace_member_unique_constraint
+```
+
+### Tenant integrity integration tests (new)
+
+```
+$ uv run pytest tests/integration/test_tenant_integrity.py -v
+11 passed
+- test_workspace_a_retrieves_own_repository
+- test_workspace_a_cannot_retrieve_workspace_b_repository
+- test_workflow_run_rejects_cross_workspace_repository (composite FK rejection)
+- test_evidence_chunk_rejects_cross_workspace_run (composite FK rejection)
+- test_evidence_chunk_rejects_cross_workspace_job (composite FK rejection)
+- test_webhook_delivery_rejects_cross_workspace_repository (composite FK rejection)
+- test_diagnosis_evidence_cross_workspace_not_surfaced (repository-layer scoping)
+- test_workflow_step_rejects_cross_workspace_access (repository-layer scoping)
+- test_diagnosis_evidence_allows_multiple_evidence_per_claim
+- test_diagnosis_evidence_rejects_duplicate_reference
+- test_failure_fingerprint_rejects_cross_workspace_access
 ```
 
 ### Property tests (Hypothesis)
@@ -135,7 +211,14 @@ $ uv run pytest tests/property/test_domain_properties.py -v
 
 ```
 $ uv run pytest -q
-57 passed
+69 passed
+```
+
+### Signature regression (Phase 0)
+
+```
+$ uv run pytest tests/security/test_signature.py -v
+5 passed
 ```
 
 ## Signature test output
@@ -144,6 +227,9 @@ $ uv run pytest -q
 $ uv run pytest -q tests/security/test_signature.py -v
 5 passed
 ```
+
+Cases: valid signature, tampered body, wrong secret, missing/malformed header,
+and the synthetic workflow_run.completed fixture (valid + tampered).
 
 ## OpenAPI contract verification
 
@@ -159,11 +245,11 @@ $ mingw32-make verify
 uv run ruff check .
 All checks passed!
 uv run ruff format --check .
-50 files already formatted
+53 files already formatted
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-57 passed
+69 passed
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches docs/contracts/openapi-v1.json
 docker compose config --quiet
@@ -181,7 +267,7 @@ $ pnpm -C frontend build
 ✓ 1675 modules transformed.
 dist/assets/index-*.css   22.10 kB │ gzip:  5.15 kB
 dist/assets/index-*.js   307.45 kB │ gzip: 92.48 kB
-✓ built in 1.31s
+✓ built in 1.36s
 ```
 
 ## Domain dependency boundary check
@@ -195,40 +281,51 @@ $ uv run pytest tests/unit/test_domain_dependency_boundary.py -v
 1 passed
 ```
 
-## Tenant isolation evidence
+## Schema drift detection (Task E)
 
-Integration tests with two workspaces (org-a, org-b) prove:
+`scripts/generate_diagnosis_schema.py --check` compares the committed
+`docs/contracts/diagnosis-v1.schema.json` against the schema generated from
+`src/ciq/diagnosis/schemas.py`. Controlled drift test:
 
-- Workspace A can retrieve its own repositories, runs, jobs, evidence, diagnoses
-- Workspace A cannot retrieve Workspace B's records through scoped repositories
-- Cross-workspace foreign key relationships rejected at DB level
-- Invalid foreign keys raise `IntegrityError`
-- Unique constraints enforced: workspace+github_repo_id, workspace+user membership
+1. Changed `run_summary.maxLength` from 2000 to 9999 in committed schema
+2. Ran `uv run python scripts/generate_diagnosis_schema.py --check` → failed with "Schema drift detected"
+3. Restored original schema via `uv run python scripts/generate_diagnosis_schema.py`
+4. Ran check again → passed
 
-## Diagnosis contract evidence
+Contract test `test_schema_drift_check_matches_generated` performs the same
+comparison using importlib (no subprocess).
 
-Valid diagnosis with multiple evidence references parses successfully.
-Invalid payloads rejected:
+## State machine verification (Task F)
 
-- Unsupported failure category
-- Invalid support level
-- Missing required fields
-- Unknown fields (`extra="forbid"`)
-- Claims with zero evidence IDs
-- Empty failure clusters
+Terminal states: COMPLETE, FAILED, IGNORED, LOGS_UNAVAILABLE,
+PERMISSION_REQUIRED, RATE_LIMITED, MODEL_UNAVAILABLE. All have empty
+outgoing transition sets. Normal states (RECEIVED, QUEUED, FETCHING_METADATA,
+FETCHING_LOGS, REDACTING, PARSING, RETRIEVING, DIAGNOSING, VALIDATING_EVIDENCE)
+have defined outgoing transitions. Illegal transitions (e.g., COMPLETE→QUEUED,
+FAILED→DIAGNOSING, RECEIVED→DIAGNOSING) are rejected by `is_valid_transition()`.
 
-## Schema drift check
+## SQLAlchemy warning investigation (Task G)
 
-`scripts/generate_diagnosis_schema.py` regenerates
-`docs/contracts/diagnosis-v1.schema.json` deterministically. Contract test
-verifies `$id == ciq.diagnosis.v1`.
+One benign `SAWarning: transaction already deassociated from connection`
+appears in test output. Root cause: `UnitOfWork.commit()` commits the
+connection-level transaction during test execution. When the fixture
+teardown calls `transaction.rollback()`, the transaction is already
+deassociated. The rollback is a harmless no-op on an already-committed
+transaction. All tests pass correctly; the warning is cosmetic only.
+
+Fix applied: `transaction.rollback()` called before `session.close()`
+in fixture teardown to minimize the deassociation window. Warning remains
+as a known benign artifact of SQLAlchemy's session/connection lifecycle.
 
 ## Secret audit
 
-- `.secrets/` ignored by Git (`.gitignore` line)
-- No secret files tracked or in Git history
-- `detect-private-key` pre-commit hook passes
-- No credentials in frontend bundles, logs, or documentation
+| Check | Result |
+|-------|--------|
+| `.secrets/` ignored by Git | ✅ Yes |
+| Secret files tracked | ✅ No |
+| Secret files in Git history | ✅ No |
+| Secrets in commits | ✅ None found |
+| `detect-private-key` pre-commit hook | ✅ Pass |
 
 ## ADR links
 
@@ -255,6 +352,8 @@ verifies `$id == ciq.diagnosis.v1`.
 
 - `76be094` feat(domain): define CIQ failure and diagnosis contracts
 - `4e7b215` feat(db): add workspace, repository, run, evidence, diagnosis, and feedback models
+- `4274cfb` docs(verification): add Phase 1 verification gate
+- `543c5dc` fix(db): add tenant integrity constraints and multi-evidence diagnosis links
 
 ## Frontend quality gates
 
@@ -263,18 +362,39 @@ Frontend unchanged from Phase 0. All four frontend checks pass:
 - `pnpm -C frontend typecheck` — pass
 - `pnpm -C frontend lint` — pass
 - `pnpm -C frontend test -- --run` — 6 tests passed
-- `pnpm -C frontend build` — built in 1.31s
+- `pnpm -C frontend build` — built in 1.36s
 
 ## Final known limitations
 
-1. Downgrade migration not tested destructively (preserves existing dev data).
+1. Downgrade migration not tested destructively on production data (tested on disposable database only).
 2. pgvector dimensions not yet hardcoded (deferred pending embedding decision).
-3. No live API endpoints for Phase 1 entities (routes added in Phase 2).
+3. No live API routes for Phase 1 entities (routes added in Phase 2).
 4. Frontend not yet wired to Phase 1 backend models (Phase 6).
+5. Webhook receiver not implemented (Phase 3).
+
+## Phase 1 requirement matrix
+
+| Requirement | Implementation evidence | Verification evidence | Status |
+|-------------|------------------------|----------------------|--------|
+| Pure enums/types | `src/ciq/domain/types.py` | 16 unit tests pass | PASS |
+| Failure taxonomy v1 | 13 categories in `FailureCategory` | Enum membership test | PASS |
+| State machine | `_INGESTION_TRANSITIONS` map | 12 property + unit tests | PASS |
+| Diagnosis schema v1 | `src/ciq/diagnosis/schemas.py` | 12 contract tests | PASS |
+| JSON Schema export | `docs/contracts/diagnosis-v1.schema.json` | Schema `$id` + drift check | PASS |
+| SQLAlchemy models | `src/ciq/persistence/models.py` | 9 + 11 integration tests | PASS |
+| Alembic migration | `bea1c5dfa2ea` + `a62cb4487051` | Fresh upgrade, downgrade, re-upgrade on disposable DB | PASS |
+| Tenant isolation | Composite FKs + scoped repositories | Cross-workspace rejection tests | PASS |
+| Repository classes | `src/ciq/persistence/repositories/__init__.py` | CRUD + constraint tests | PASS |
+| Unit of Work | `src/ciq/persistence/uow.py` | Rollback/commit tests | PASS |
+| Deterministic fixtures | Test data synthetic only | All fixtures synthetic | PASS |
+| Domain dependency boundary | `test_domain_dependency_boundary.py` | 1 subprocess test | PASS |
+| Contract drift test | `test_schema_drift_check_matches_generated` | Generated vs committed comparison | PASS |
+| `make verify` | All targets pass | Full output recorded | PASS |
+| Frontend gates unchanged | typecheck/lint/test/build | All pass | PASS |
 
 Phase 1 is **complete**. All exit criteria from PROJECT.md Section 14 are satisfied:
 - Test can insert workspace, installation, repository, run, job, step, evidence, diagnosis, feedback
 - Invalid states and cross-workspace relationships are rejected
 - Domain imports do not load FastAPI/SQLAlchemy/Redis
-- Migrations build an empty schema deterministically
+- Migrations build an empty schema deterministically (verified with Alembic on disposable database)
 - Full `make verify` passes
