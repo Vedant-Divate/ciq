@@ -8,6 +8,13 @@ CIQ_PROJECT.md
 .env.*
 !.env.example
 .secrets/
+*.pem
+
+# Test and coverage output
+.coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
 
 # Python
 __pycache__/
