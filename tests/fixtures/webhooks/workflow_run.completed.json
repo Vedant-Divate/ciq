@@ -1,0 +1,24 @@
+{
+  "action": "completed",
+  "workflow_run": {
+    "id": 46571714045,
+    "name": "CIQ Phase 0 spike",
+    "run_attempt": 1,
+    "status": "completed",
+    "conclusion": "failure",
+    "event": "workflow_dispatch",
+    "head_sha": "9bc00bd57cb969d1c25fccf2c1c1dd4c2c162e2d",
+    "html_url": "https://github.com/Vedant-Divate/ciq-phase0-spike/actions/runs/46571714045",
+    "repository": {
+      "id": 0,
+      "name": "ciq-phase0-spike",
+      "full_name": "Vedant-Divate/ciq-phase0-spike"
+    }
+  },
+  "installation": {
+    "id": 0
+  },
+  "sender": {
+    "login": "synthetic-spike-user"
+  }
+}
