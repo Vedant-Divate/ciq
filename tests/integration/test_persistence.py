@@ -53,8 +53,8 @@ def session(test_engine):
     transaction = connection.begin()
     session = Session(bind=connection)
     yield session
-    session.close()
     transaction.rollback()
+    session.close()
     connection.close()
 
 

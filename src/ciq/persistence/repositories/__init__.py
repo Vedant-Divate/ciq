@@ -341,6 +341,18 @@ class WorkflowStepRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def get_by_id(self, *, workspace_id: UUID, step_id: UUID) -> WorkflowStep | None:
+        stmt = (
+            select(WorkflowStep)
+            .join(WorkflowJob, WorkflowStep.workflow_job_id == WorkflowJob.id)
+            .join(WorkflowRun, WorkflowJob.workflow_run_id == WorkflowRun.id)
+            .where(
+                WorkflowStep.id == step_id,
+                WorkflowRun.workspace_id == workspace_id,
+            )
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
     def create(
         self,
         *,
@@ -422,12 +434,20 @@ class FailureFingerprintRepository:
         repository_id: UUID,
         workflow_id: int,
         signature_hash: str,
+        workspace_id: UUID | None = None,
     ) -> FailureFingerprint | None:
-        stmt = select(FailureFingerprint).where(
+        conditions = [
             FailureFingerprint.repository_id == repository_id,
             FailureFingerprint.workflow_id == workflow_id,
             FailureFingerprint.signature_hash == signature_hash,
-        )
+        ]
+        if workspace_id is not None:
+            conditions.append(
+                FailureFingerprint.repository_id.in_(
+                    select(Repository.id).where(Repository.workspace_id == workspace_id)
+                )
+            )
+        stmt = select(FailureFingerprint).where(*conditions)
         return self._session.execute(stmt).scalar_one_or_none()
 
     def create(
@@ -507,6 +527,20 @@ class DiagnosisEvidenceRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def get_by_diagnosis(
+        self, *, workspace_id: UUID, diagnosis_id: UUID
+    ) -> list[DiagnosisEvidence]:
+        stmt = (
+            select(DiagnosisEvidence)
+            .join(Diagnosis, DiagnosisEvidence.diagnosis_id == Diagnosis.id)
+            .join(WorkflowRun, Diagnosis.workflow_run_id == WorkflowRun.id)
+            .where(
+                DiagnosisEvidence.diagnosis_id == diagnosis_id,
+                WorkflowRun.workspace_id == workspace_id,
+            )
+        )
+        return list(self._session.execute(stmt).scalars())
+
     def link(
         self,
         *,
@@ -532,6 +566,20 @@ class DiagnosisFeedbackRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def get_by_diagnosis(
+        self, *, workspace_id: UUID, diagnosis_id: UUID
+    ) -> list[DiagnosisFeedback]:
+        stmt = (
+            select(DiagnosisFeedback)
+            .join(Diagnosis, DiagnosisFeedback.diagnosis_id == Diagnosis.id)
+            .join(WorkflowRun, Diagnosis.workflow_run_id == WorkflowRun.id)
+            .where(
+                DiagnosisFeedback.diagnosis_id == diagnosis_id,
+                WorkflowRun.workspace_id == workspace_id,
+            )
+        )
+        return list(self._session.execute(stmt).scalars())
+
     def create(
         self,
         *,
@@ -556,6 +604,18 @@ class DiagnosisFeedbackRepository:
 class AuditEventRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    def list_by_workspace(
+        self, *, workspace_id: UUID, limit: int = 50, offset: int = 0
+    ) -> list[AuditEvent]:
+        stmt = (
+            select(AuditEvent)
+            .where(AuditEvent.workspace_id == workspace_id)
+            .order_by(AuditEvent.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(self._session.execute(stmt).scalars())
 
     def record(
         self,

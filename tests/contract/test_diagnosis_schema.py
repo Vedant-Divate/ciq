@@ -187,3 +187,29 @@ def test_schema_has_expected_id() -> None:
     )
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert schema.get("$id") == DIAGNOSIS_SCHEMA_ID
+
+
+def test_schema_drift_check_matches_generated() -> None:
+    """The committed schema must match the generated schema exactly.
+
+    This establishes genuine contract drift detection: any meaningful schema
+    change (field added/removed, type changed, enum changed, constraint
+    changed, etc.) causes this test to fail.
+    """
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "generate_diagnosis_schema.py"
+    spec = importlib.util.spec_from_file_location("generate_diagnosis_schema", script_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    generated = module._generate_schema()
+
+    schema_path = (
+        Path(__file__).resolve().parents[2] / "docs" / "contracts" / "diagnosis-v1.schema.json"
+    )
+    committed = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    assert (
+        committed == generated
+    ), "Schema drift detected: committed schema does not match generated schema"

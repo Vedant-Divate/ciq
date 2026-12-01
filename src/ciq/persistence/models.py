@@ -23,6 +23,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -190,6 +191,11 @@ class Repository(Base):
             "github_repo_id",
             unique=True,
         ),
+        UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_repositories_id_workspace_id",
+        ),
     )
 
 
@@ -213,9 +219,20 @@ class WebhookDelivery(Base):
     __table_args__ = (
         ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["repository_id"], ["repositories.id"], ondelete="SET NULL"),
+        ForeignKeyConstraint(
+            ["repository_id", "workspace_id"],
+            ["repositories.id", "repositories.workspace_id"],
+            name="fk_webhook_deliveries_repo_workspace",
+            ondelete="CASCADE",
+        ),
         Index("ix_webhook_deliveries_delivery_id", "delivery_id", unique=True),
         Index("ix_webhook_deliveries_workspace_id", "workspace_id"),
         Index("ix_webhook_deliveries_received_at", "received_at"),
+        UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_webhook_deliveries_id_workspace_id",
+        ),
     )
 
 
@@ -245,6 +262,12 @@ class WorkflowRun(Base):
     __table_args__ = (
         ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["repository_id"], ["repositories.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["repository_id", "workspace_id"],
+            ["repositories.id", "repositories.workspace_id"],
+            name="fk_workflow_runs_repo_workspace",
+            ondelete="CASCADE",
+        ),
         Index("ix_workflow_runs_workspace_id", "workspace_id"),
         Index("ix_workflow_runs_repository_id", "repository_id"),
         Index(
@@ -256,6 +279,11 @@ class WorkflowRun(Base):
         ),
         Index("ix_workflow_runs_github_run_id", "github_run_id"),
         Index("ix_workflow_runs_ingestion_status", "ingestion_status"),
+        UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_workflow_runs_id_workspace_id",
+        ),
     )
 
 
@@ -287,6 +315,11 @@ class WorkflowJob(Base):
         ),
         Index("ix_workflow_jobs_github_job_id", "github_job_id"),
         Index("ix_workflow_jobs_conclusion", "conclusion"),
+        UniqueConstraint(
+            "id",
+            "workflow_run_id",
+            name="uq_workflow_jobs_id_workflow_run_id",
+        ),
     )
 
 
@@ -341,6 +374,24 @@ class EvidenceChunk(Base):
         ForeignKeyConstraint(["repository_id"], ["repositories.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["workflow_run_id"], ["workflow_runs.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["workflow_job_id"], ["workflow_jobs.id"], ondelete="SET NULL"),
+        ForeignKeyConstraint(
+            ["repository_id", "workspace_id"],
+            ["repositories.id", "repositories.workspace_id"],
+            name="fk_evidence_chunks_repo_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_run_id", "workspace_id"],
+            ["workflow_runs.id", "workflow_runs.workspace_id"],
+            name="fk_evidence_chunks_run_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_job_id", "workflow_run_id"],
+            ["workflow_jobs.id", "workflow_jobs.workflow_run_id"],
+            name="fk_evidence_chunks_job_run",
+            ondelete="CASCADE",
+        ),
         Index("ix_evidence_chunks_workspace_id", "workspace_id"),
         Index("ix_evidence_chunks_repository_id", "repository_id"),
         Index("ix_evidence_chunks_run_id", "workflow_run_id"),
@@ -430,8 +481,9 @@ class DiagnosisEvidence(Base):
         ForeignKeyConstraint(["diagnosis_id"], ["diagnoses.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["evidence_chunk_id"], ["evidence_chunks.id"], ondelete="CASCADE"),
         Index(
-            "ix_diagnosis_evidence_diagnosis_claim",
+            "uq_diagnosis_evidence_diagnosis_evidence_claim",
             "diagnosis_id",
+            "evidence_chunk_id",
             "claim_key",
             unique=True,
         ),
