@@ -1,0 +1,74 @@
+"""FastAPI application with liveness and readiness endpoints.
+
+Responses contain only static status information. Connection errors are
+reduced to safe status strings so no host, credential or driver detail leaks.
+"""
+
+from collections.abc import Callable
+from typing import Literal
+
+from fastapi import FastAPI, Response, status
+from pydantic import BaseModel
+
+from ciq import __version__
+from ciq.config import get_settings
+from ciq.persistence.database import database_available
+from ciq.workers.queue import queue_available
+
+HealthStatus = Literal["ok"]
+ComponentStatus = Literal["ok", "unavailable"]
+ReadyStatus = Literal["ready", "not_ready"]
+
+
+class HealthResponse(BaseModel):
+    status: HealthStatus
+    app: str
+    version: str
+
+
+class ReadyResponse(BaseModel):
+    status: ReadyStatus
+    database: ComponentStatus
+    queue: ComponentStatus
+
+
+def create_app(
+    *,
+    database_check: Callable[[], bool] = database_available,
+    queue_check: Callable[[], bool] = queue_available,
+) -> FastAPI:
+    """Build the application, allowing checks to be replaced in tests."""
+
+    settings = get_settings()
+    app = FastAPI(title=settings.app_name, version=__version__)
+
+    @app.get("/api/health", response_model=HealthResponse, tags=["ops"])
+    def health() -> HealthResponse:
+        return HealthResponse(status="ok", app=settings.app_name, version=__version__)
+
+    @app.get("/api/ready", response_model=ReadyResponse, tags=["ops"])
+    def ready(response: Response) -> ReadyResponse:
+        database: ComponentStatus = "ok" if _safe(database_check) else "unavailable"
+        queue: ComponentStatus = "ok" if _safe(queue_check) else "unavailable"
+        is_ready = database == "ok" and queue == "ok"
+        if not is_ready:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return ReadyResponse(
+            status="ready" if is_ready else "not_ready",
+            database=database,
+            queue=queue,
+        )
+
+    return app
+
+
+def _safe(check: Callable[[], bool]) -> bool:
+    """Run a readiness probe without propagating exceptions."""
+
+    try:
+        return check()
+    except Exception:
+        return False
+
+
+app = create_app()
