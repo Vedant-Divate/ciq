@@ -1,0 +1,6 @@
+{
+  "name": "CIQ — GitHub Actions Failure Investigation",
+  "description": "Read-only GitHub Actions failure-investigation workspace shell. Understand why your build failed without modifying repositories, rerunning workflows, or creating branches.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

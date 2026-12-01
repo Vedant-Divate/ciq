@@ -1,7 +1,7 @@
 # Phase 0 verification — foundations, repository skeleton, and GitHub integration spike
 
 Date: 2026-12-01
-Status: **backend skeleton and proxy spike complete; two exit-criteria items remain blocked by the human** (real GitHub App delivery and AI Studio ZIP export). No later phase was started.
+Status: **backend skeleton, proxy spike, and frontend export integration complete; one exit-criteria item remains blocked by the human** (real GitHub App delivery). No later phase was started.
 
 ## Pre-code plan (required by Appendix B)
 
@@ -208,18 +208,56 @@ ruff-format..............................................(no files to check)Skip
 
 ## Frontend export / build
 
-**Blocked.** The in-app browser reached `accounts.google.com` and returned "Couldn't sign you in — This browser or app may not be secure." The agent could not open AI Studio Build mode or export a ZIP. The human was given the Phase 0 AI Studio prompt (Appendix G.1-derived) and chose to generate/export it. No hand-written React scaffold was committed as a substitute; `frontend/` currently contains only a directory placeholder. ADR-0003 records the workflow.
+The human generated the Phase 0 shell in Google AI Studio and exported
+`ciq-—-github-actions-failure-investigation.zip`. The agent extracted it and
+replaced **only** `frontend/`; repository root, backend, `PROJECT.md`,
+`AGENTS.md` and git metadata were untouched.
 
-Required when the ZIP is available:
+### Export review (Section 13.5 / Appendix G.5)
+
+- `package.json` scripts reviewed: `dev`, `build`, `preview`, `typecheck`, `lint` (`oxlint src`), `test` (`vitest run`), `clean`.
+- Removed generated server-side/unused dependencies that violated the
+  frontend-only constraint: `@google/genai`, `express`, `dotenv`,
+  `@types/express`, ESLint stack, `autoprefixer`, `esbuild`, `tsx`, and the
+  `bun.lock`. Added `pnpm-workspace.yaml` allowing only the `esbuild` build
+  script and generated `pnpm-lock.yaml`.
+- Corrected a contract mismatch: generated types expected `ready: boolean`
+  and `timestamp`/`service` fields, but the authoritative FastAPI responses
+  are `{status, app, version}` and `{status, database, queue}`. The typed
+  contract, validators, and mock test now match `docs/contracts/openapi-v1.json`
+  and `src/ciq/api/app.py`. No invented endpoint was kept.
+- No `dangerouslySetInnerHTML`, no token/localStorage use, no provider key,
+  and no server code in the bundle. Demo fixtures are labelled
+  `Synthetic demo scenario`; log text renders as text.
+- Pinned `oxlint` to 1.95.0 because 1.96.0 was rejected by pnpm's
+  minimum-release-age supply-chain policy (tracked in `docs/questions.md`).
 
 ```text
-pnpm -C frontend typecheck
-pnpm -C frontend lint
-pnpm -C frontend test -- --run
-pnpm -C frontend build
+$ pnpm install --no-frozen-lockfile
+Done in 5.7s using pnpm v12.6.0
+
+$ pnpm typecheck
+$ tsc --noEmit
+
+$ pnpm test
+ Test Files  2 passed (2)
+      Tests  6 passed (6)
+
+$ pnpm lint
+$ oxlint src
+
+$ pnpm build
+✓ 1675 modules transformed.
+dist/assets/index-*.css   22.31 kB │ gzip:  5.30 kB
+dist/assets/index-*.js   307.45 kB │ gzip: 92.48 kB
+✓ built in 370ms
 ```
 
-The export must not replace the repository root; `PROJECT.md`, `AGENTS.md`, backend code and git metadata must survive (Section 13.5).
+Screenshots of `/` and `/app` were captured in the in-app browser; both show
+the synthetic-demo label and the read-only/no-auto-fix notice. The rendered
+style is a light blue-gray SaaS shell (Plus Jakarta Sans + JetBrains Mono),
+functionally correct but visually generic; design-direction comparison is
+recorded separately by the human.
 
 ## Security / privacy checks
 
@@ -237,7 +275,7 @@ The export must not replace the repository root; `PROJECT.md`, `AGENTS.md`, back
 - [ADR-0003 — AI Studio ZIP export workflow](decisions/ADR-0003-two-workspace-frontend.md)
 - [ADR-0004 — GitHub permissions and spike scope](decisions/ADR-0004-github-permissions.md)
 - [ADR-0005 — PostgreSQL and Redis development choices](decisions/ADR-0005-postgres-redis.md)
-- [Open questions and provisional behaviors](questions.md) — hard blockers: Q-01 (real App), Q-02 (real webhook), Q-06 (frontend ZIP).
+- [Open questions and provisional behaviors](questions.md) — remaining hard blocker: Q-01/Q-02 (real App and webhook). Q-06 (frontend ZIP) is resolved.
 
 ## Commits
 
@@ -260,7 +298,7 @@ The export must not replace the repository root; `PROJECT.md`, `AGENTS.md`, back
 | Signature accepts valid, rejects tampered | Pass |
 | Read-only endpoint/permission matrix | Pass via proxy; real App installation token not tested (Q-01) |
 | Test App can fetch one run, jobs and log | Proxy equivalent pass; real App not available (Q-01) |
-| Frontend ZIP export/build works | Blocked (Q-06) |
+| Frontend ZIP export/build works | Pass (human export, agent review + build) |
 | No secret committed | Pass |
 
-Phase 0 is **not** claimed fully complete until Q-01/Q-02 and Q-06 are closed by the human. No Phase 1 work was started.
+Phase 0 is **not** claimed fully complete until Q-01/Q-02 (real GitHub App and webhook delivery) are closed by the human. No Phase 1 work was started.

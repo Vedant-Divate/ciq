@@ -10,6 +10,9 @@ CIQ_PROJECT.md
 .secrets/
 *.pem
 
+# Generated downloads
+*.zip
+
 # Test and coverage output
 .coverage
 coverage.xml
