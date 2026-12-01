@@ -1,6 +1,6 @@
 .PHONY: verify lint format-check typecheck test contracts compose-config compose-up compose-down migrate frontend-verify
 
-verify: lint format-check typecheck test contracts compose-config
+verify: lint format-check typecheck test contracts compose-config frontend-verify
 
 lint:
 	uv run ruff check .

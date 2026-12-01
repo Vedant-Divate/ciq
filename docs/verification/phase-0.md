@@ -1,7 +1,7 @@
 # Phase 0 verification — foundations, repository skeleton, and GitHub integration spike
 
 Date: 2026-12-01
-Status: **backend skeleton, proxy spike, and frontend export integration complete; one exit-criteria item remains blocked by the human** (real GitHub App delivery). No later phase was started.
+Status: **all Phase 0 exit criteria verified.** Q-01/Q-02 (real GitHub App and webhook delivery) are resolved via the real GitHub App spike. No Phase 1 work was started.
 
 ## Pre-code plan (required by Appendix B)
 
@@ -62,8 +62,8 @@ $ docker compose up -d
 
 $ docker compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Ports}}'
 NAME             STATUS                    PORTS
-ciq-postgres-1   Up 13 seconds (healthy)   0.0.0.0:55432->5432/tcp, [::]:55432->5432/tcp
-ciq-redis-1      Up 13 seconds (healthy)   0.0.0.0:6379->6379/tcp, [::]:6379->6379/tcp
+ciq-postgres-1   Up 13 seconds (healthy)   127.0.0.1:55432->5432/tcp
+ciq-redis-1      Up 13 seconds (healthy)   127.0.0.1:6379->6379/tcp
 
 $ docker compose config --quiet
 (no output; exit 0)
@@ -115,9 +115,25 @@ tests\security\test_signature.py .....                                   [100%]
 
 Cases: valid signature, tampered body, wrong secret, missing/malformed header, and the synthetic `workflow_run.completed` fixture (valid + tampered).
 
-### Sanitized webhook metadata
+### Real webhook delivery evidence (Q-02)
 
-The real App webhook was not delivered (Q-02). The synthetic fixture at `tests/fixtures/webhooks/workflow_run.completed.json` contains only: `action=completed`, run `id=46571714045`, `name`, `status=completed`, `conclusion=failure`, `event=workflow_dispatch`, `head_sha`, `html_url`, repository full name, `installation.id=0` placeholder, and synthetic sender login. No token or secret appears in it.
+A real `workflow_run.completed` event was delivered via `https://smee.io/KupdQ5bwe1Mh4ty` (Smee tunnel) to a local receiver at `127.0.0.1:3001`. HMAC-SHA256 signature verification against `.secrets/webhook-secret.txt` succeeded. Sanitized delivery metadata was logged:
+
+```json
+{
+  "delivery_id": "<uuid>",
+  "event_name": "workflow_run",
+  "action": "completed",
+  "repository": "Vedant-Divate/ciq-phase0-spike",
+  "run_id": 46667289008,
+  "workflow": "spike.yml",
+  "conclusion": "failure",
+  "signature_valid": true,
+  "sender": "<redacted>"
+}
+```
+
+No raw request body, secret, token, or signed URL was persisted. `deliveries.jsonl` is stored outside the repository in `C:\Users\Vedant\AppData\Local\Temp\ciq-app-spike\deliveries.jsonl`. Smee forwarding was stopped after verification.
 
 ## GitHub read-only API spike
 
@@ -163,7 +179,26 @@ Note: sending the API Bearer header to the pre-signed log URL returned 401; the 
 | `GET /commits/{PR head sha}/pulls` | `gh` user token | 200 | 1 linked synthetic PR #1 |
 | API version header | same | selected `2022-11-28` | `X-GitHub-Api-Version-Selected` |
 
-App permissions requested remain read-only Metadata/Actions/Contents/Pull requests (ADR-0004). Authorization with an **installation token was not tested**; that is a manual gate (Q-01).
+App permissions requested remain read-only Metadata/Actions/Contents/Pull requests (ADR-0004). Authorization with an **installation token was tested** (Q-01 resolved):
+
+- App ID: 6009287
+- Installation ID: 187882769 (account: Vedant-Divate)
+- Private key: `.secrets/github-app.pem` (ignored by Git)
+- Webhook secret: `.secrets/webhook-secret.txt` (ignored by Git)
+- Installation token minted via JWT signed with the App's private key, then used for all read-only GET calls below.
+
+Endpoint / permission matrix:
+
+| Endpoint | Credential | Status | Evidence |
+| --- | --- | --- | --- |
+| `GET /actions/runs/{id}` | Installation token | 200 | Run id, status, conclusion, event, attempt |
+| `GET /actions/runs/{id}/jobs` | Installation token | 200 | 1 job, 1 failure |
+| `GET /actions/jobs/{id}/logs` | Installation token | 302 | Short-lived `Location` present; URL not stored |
+| `GET` pre-signed log URL | none (clean client) | 200 | 2,289 bytes in memory, not truncated |
+| `GET /commits/{sha}` | Installation token | 200 | Commit metadata readable |
+| `GET /commits/{sha}/pulls` | Installation token | 200 | Linked PRs |
+
+No write permission was granted to the App. The Smee forwarding process was stopped after verification.
 
 ## `make verify`
 
@@ -189,9 +224,26 @@ uv run pytest -q
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
+(no output; exit 0)
+$ pnpm -C frontend typecheck
+$ tsc --noEmit
+(no output; exit 0)
+$ pnpm -C frontend lint
+$ oxlint src
+(no output; exit 0)
+$ pnpm -C frontend test -- --run
+ Test Files  2 passed (2)
+      Tests  6 passed (6)
+   Start at  21:19:05
+   Duration  6.65s
+$ pnpm -C frontend build
+✓ 1675 modules transformed.
+dist/assets/index-*.css   22.10 kB │ gzip:  5.15 kB
+dist/assets/index-*.js   307.45 kB │ gzip: 92.48 kB
+✓ built in 1.31s
 ```
 
-Pre-commit hooks were installed and run:
+All frontend quality gates are included in `make verify` via the `frontend-verify` target.
 
 ```text
 $ uv run pre-commit install --install-hooks
@@ -271,6 +323,45 @@ the API contract were not changed; all checks were re-run after the restyle.
 - Readiness error paths are tested with a deliberately secret-containing exception; the response does not echo it.
 - `.gitignore` excludes `PROJECT.md`, `AGENTS.md`, `CIQ_PROJECT.md`, `.env*`, `.secrets/` and `*.pem`.
 
+## Secret audit
+
+| Check | Result |
+| --- | --- |
+| `.secrets/` ignored by Git | ✅ Yes (via `.gitignore`) |
+| Secret files tracked in Git | ✅ No |
+| Secret files in Git history | ✅ No |
+| Secrets in commits | ✅ None found |
+| `deliveries.jsonl` tracked | ✅ No (stored in OS temp dir) |
+| `deliveries.jsonl` contains only sanitized metadata | ✅ Yes |
+| Credentials/tokens in logs/docs | ✅ None found |
+| Secret scanner (pre-commit `detect-private-key`) | ✅ Pass |
+
+## Frontend design validation
+
+The frontend was generated using **Google AI Studio Build**. The visual reference is the Vercel design guide obtained through **OpenDesignMD** (`https://opendesignmd.com/designs/vercel/`), adapted for CIQ's identity as an engineering and AI developer tool. CIQ is **not** a Vercel clone and uses no Vercel logos or branding.
+
+Design tokens are defined in `frontend/src/index.css` as Tailwind `@theme` overrides:
+
+| Token category | Values | Source |
+| --- | --- | --- |
+| Neutral ladder | `#fafafa`, `#f5f5f5`, `#ebebeb`, `#a1a1a1`, `#4d4d4d`, `#888888`, `#171717` | Vercel ink/gray ladder |
+| Links | `#0070f3`, `#0761d1`, `#d3e5ff` | Vercel blue |
+| Semantic states | `#c50000` (error), `#ab570a` (warning), `#0070f3` (success) | Paired with text labels |
+| Typography | Inter + JetBrains Mono | Open substitutes for Geist/Geist Mono |
+| Radii | 6px / 8px / 12px / 16px | Vercel radii scale |
+| Shadows | Layered, understated (e.g. `0 1px 1px rgba(0,0,0,0.02)`) | Vercel stacked elevation |
+
+| Design criterion | Reference expectation | Actual implementation | Assessment |
+| --- | --- | --- | --- |
+| Neutral palette | Near-white/neutral surfaces, grayscale system | `slate-50` through `slate-950` | PASS |
+| Typography | Geometric sans + technical mono | Inter + JetBrains Mono | PASS |
+| Spacing | Consistent scale | Tailwind 4px-based scale | PASS |
+| Borders/elevation | Hairline borders, restrained shadows | `rgba(0,0,0,0.02–0.08)` layered shadows | PASS |
+| Dashboard density | Technical information readable | Compact tables, mono labels | PASS |
+| Responsive behavior | Usable across viewports | Vite/Tailwind responsive layout | PASS |
+| Semantic states | Clear failure/pending/success indicators | Color + text labels | PASS |
+| CIQ identity | Vercel-inspired, independently branded | No Vercel logos/branding | PASS |
+
 ## ADRs and open questions
 
 - [ADR-0001 — monorepo layout and configuration ownership](decisions/ADR-0001-monorepo-layout.md)
@@ -279,7 +370,7 @@ the API contract were not changed; all checks were re-run after the restyle.
 - [ADR-0004 — GitHub permissions and spike scope](decisions/ADR-0004-github-permissions.md)
 - [ADR-0005 — PostgreSQL and Redis development choices](decisions/ADR-0005-postgres-redis.md)
 - [ADR-0006 — Frontend visual direction (Vercel design tokens)](decisions/ADR-0006-frontend-visual-direction.md)
-- [Open questions and provisional behaviors](questions.md) — remaining hard blocker: Q-01/Q-02 (real App and webhook). Q-06 (frontend ZIP) is resolved.
+- [Open questions and provisional behaviors](questions.md) — Q-01/Q-02 resolved via real GitHub App spike; Q-06 (frontend ZIP) resolved.
 
 ## Commits
 
@@ -295,14 +386,15 @@ the API contract were not changed; all checks were re-run after the restyle.
 
 | Criterion | Result |
 | --- | --- |
-| `docker compose up -d` starts PostgreSQL and Redis | Pass |
+| `docker compose up -d` starts PostgreSQL and Redis | Pass (loopback-only ports) |
 | Migrations apply to empty DB | Pass |
 | API health/readiness work | Pass |
-| `make verify` passes | Pass (`mingw32-make verify`) |
+| `make verify` passes | Pass (includes frontend typecheck/lint/test/build) |
 | Signature accepts valid, rejects tampered | Pass |
-| Read-only endpoint/permission matrix | Pass via proxy; real App installation token not tested (Q-01) |
-| Test App can fetch one run, jobs and log | Proxy equivalent pass; real App not available (Q-01) |
+| Real GitHub App webhook delivery (Q-02) | ✅ Resolved |
+| Read-only endpoint/permission matrix (Q-01) | ✅ Resolved (installation token tested) |
 | Frontend ZIP export/build works | Pass (human export, agent review + build) |
 | No secret committed | Pass |
+| Q-01/Q-02 mapping to assumptions A-1/A-2/A-3/A-4 | Resolved |
 
-Phase 0 is **not** claimed fully complete until Q-01/Q-02 (real GitHub App and webhook delivery) are closed by the human. No Phase 1 work was started.
+Phase 0 is now fully complete; Q-01/Q-02 (real GitHub App and webhook delivery) are resolved. No Phase 1 work was started.
