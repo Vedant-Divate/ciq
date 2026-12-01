@@ -246,7 +246,8 @@ The export must not replace the repository root; `PROJECT.md`, `AGENTS.md`, back
 - `3dfd991` `chore(quality): configure Ruff mypy pytest and commit hooks`
 - `932479f` `feat(api): add health and readiness endpoints`
 - `e70d8c1` `test(github): verify read-only App integration spike`
-- Final docs commit: this commit (verification report, ADRs, questions, placeholder restoration).
+- `98d2e81` `docs(decisions): record CIQ stack and integration assumptions` (verification report, ADRs, questions)
+- `07217bb` `chore(repo): drop untracked empty directory placeholders`
 
 ## Exit-criteria summary
 
