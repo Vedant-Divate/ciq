@@ -1,0 +1,27 @@
+# Ground-truth / agent instructions — kept local, never committed
+PROJECT.md
+AGENTS.md
+CIQ_PROJECT.md
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+
+# Frontend / Node
+node_modules/
+frontend/dist/
+
+# OS
+.DS_Store
+Thumbs.db
