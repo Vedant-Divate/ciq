@@ -247,7 +247,7 @@ The export must not replace the repository root; `PROJECT.md`, `AGENTS.md`, back
 - `932479f` `feat(api): add health and readiness endpoints`
 - `e70d8c1` `test(github): verify read-only App integration spike`
 - `98d2e81` `docs(decisions): record CIQ stack and integration assumptions` (verification report, ADRs, questions)
-- `07217bb` `chore(repo): drop untracked empty directory placeholders`
+- `9539635` `chore(repo): drop untracked empty directory placeholders`
 
 ## Exit-criteria summary
 
