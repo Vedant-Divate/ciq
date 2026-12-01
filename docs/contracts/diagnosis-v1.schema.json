@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ciq.diagnosis.v1",
+  "title": "CIQ Diagnosis v1",
+  "description": "Versioned diagnosis output contract for CIQ GitHub Actions failure investigation. Schema id: ciq.diagnosis.v1",
+  "version": "1",
+  "type": "object",
+  "required": [
+    "status",
+    "run_summary",
+    "failure_clusters",
+    "overall_limitations",
+    "analysis_notes"
+  ],
+  "properties": {
+    "diagnosis_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Diagnosis Version",
+      "type": "integer"
+    },
+    "status": {
+      "$ref": "#/$defs/DiagnosisStatus"
+    },
+    "run_summary": {
+      "maxLength": 2000,
+      "minLength": 1,
+      "title": "Run Summary",
+      "type": "string"
+    },
+    "failure_clusters": {
+      "items": {
+        "$ref": "#/$defs/FailureCluster"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "title": "Failure Clusters",
+      "type": "array"
+    },
+    "overall_limitations": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 10,
+      "title": "Overall Limitations",
+      "type": "array"
+    },
+    "analysis_notes": {
+      "$ref": "#/$defs/AnalysisNotes"
+    }
+  },
+  "additionalProperties": false
+}
