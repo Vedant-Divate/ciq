@@ -444,6 +444,42 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "WebhookAck": {
+        "description": "Acknowledgement returned to GitHub.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action"
+          },
+          "event": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "WebhookAck",
+        "type": "object"
+      },
       "WorkspaceListResponse": {
         "additionalProperties": false,
         "properties": {
@@ -833,6 +869,28 @@
         "summary": "Ready",
         "tags": [
           "ops"
+        ]
+      }
+    },
+    "/api/webhooks/github": {
+      "post": {
+        "description": "Receive a GitHub App webhook delivery.",
+        "operationId": "github_webhook_api_webhooks_github_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Github Webhook",
+        "tags": [
+          "webhooks"
         ]
       }
     },

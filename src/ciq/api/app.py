@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from ciq import __version__
 from ciq.api.errors import register_error_handlers
-from ciq.api.routes import auth, workspaces
+from ciq.api.routes import auth, webhooks, workspaces
 from ciq.config import get_settings
 from ciq.persistence.database import database_available
 from ciq.workers.queue import queue_available
@@ -48,6 +48,7 @@ def create_app(
 
     app.include_router(auth.router)
     app.include_router(workspaces.router)
+    app.include_router(webhooks.router)
 
     @app.get("/api/health", response_model=HealthResponse, tags=["ops"])
     def health() -> HealthResponse:
