@@ -57,6 +57,9 @@ UTC-aware timestamps. Tenant integrity enforced through composite foreign keys:
 | `EvidenceChunk` | (workflow_run_id, workspace_id) → workflow_runs(id, workspace_id) | Evidence must belong to same workspace as its run |
 | `EvidenceChunk` | (workflow_job_id, workflow_run_id) → workflow_jobs(id, workflow_run_id) | Evidence must reference a job in its run |
 | `WebhookDelivery` | (repository_id, workspace_id) → repositories(id, workspace_id) | Webhook must belong to same workspace as its repository |
+| `Diagnosis` | (workflow_run_id, workspace_id) → workflow_runs(id, workspace_id) | Diagnosis must belong to same workspace as its run |
+| `DiagnosisEvidence` | (diagnosis_id, workspace_id) → diagnoses(id, workspace_id) | Evidence link must belong to same workspace as diagnosis |
+| `DiagnosisEvidence` | (evidence_chunk_id, workspace_id) → evidence_chunks(id, workspace_id) | Evidence link must belong to same workspace as evidence chunk |
 
 Unique constraints on referenced column pairs support the composite FKs.
 
@@ -73,10 +76,12 @@ All repository methods accessing workspace-owned data require explicit
 | Repository | Method | Scope enforcement |
 |------------|--------|-------------------|
 | `WorkflowStepRepository` | `get_by_id(workspace_id, step_id)` | Joins step→job→run, filters by workspace |
-| `FailureFingerprintRepository` | `get_by_signature(repository_id, workflow_id, signature_hash, workspace_id)` | Optional workspace filter via subquery |
+| `FailureFingerprintRepository` | `get_by_signature(repository_id, workflow_id, signature_hash, workspace_id)` | `workspace_id` mandatory; joins to `repositories` to enforce workspace ownership |
 | `DiagnosisEvidenceRepository` | `get_by_diagnosis(workspace_id, diagnosis_id)` | Joins diagnosis→run, filters by workspace |
 | `DiagnosisFeedbackRepository` | `get_by_diagnosis(workspace_id, diagnosis_id)` | Joins feedback→diagnosis→run, filters by workspace |
 | `AuditEventRepository` | `list_by_workspace(workspace_id, limit, offset)` | Direct workspace filter |
+| `WebhookDeliveryRepository` | `get_by_delivery_id(workspace_id, delivery_id)` | Workspace-scoped retrieval |
+| `WebhookDeliveryRepository` | `exists_by_delivery_id(delivery_id)` | Internal dedup check (unscoped, returns boolean only) |
 
 ### 7. Unit of Work (`src/ciq/persistence/uow.py`)
 
@@ -84,6 +89,19 @@ All repository methods accessing workspace-owned data require explicit
 session with explicit commit/rollback/close lifecycle. `unit_of_work()`
 context manager creates a fresh session, auto-commits on success, rolls
 back on exception, closes on exit.
+
+**Session lifecycle:**
+- `close_on_exit=False` (default): caller manages the session; used by tests
+  that bind a session to a connection for isolation.
+- `close_on_exit=True` (via `unit_of_work()`): UoW creates and closes its own
+  session; used by production code paths.
+
+### 7. Test transaction isolation
+
+Tests bind a `Session` to a connection without beginning a connection-level
+transaction. Each test's `UnitOfWork.commit()` commits its own work through
+the session; data persists between tests but each test uses unique IDs
+(different installation IDs, delivery IDs, etc.), so there is no conflict.
 
 ## Exact tool versions
 
@@ -141,6 +159,22 @@ Both operations succeeded. Disposable database cleaned up after verification.
 | `0001_baseline` | Phase 0 baseline (empty) |
 | `bea1c5dfa2ea` | Add workspace, repository, run, evidence, diagnosis, and feedback models |
 | `a62cb4487051` | Add tenant integrity composite constraints |
+| `02636bf480f9` | Add `workspace_id` to `diagnoses` and `diagnosis_evidence` with composite FKs |
+
+### DiagnosisEvidence database-level integrity
+
+`Diagnosis` now has `workspace_id` with a composite FK to
+`workflow_runs(id, workspace_id)`. `DiagnosisEvidence` has `workspace_id`
+with composite FKs to both `diagnoses(id, workspace_id)` and
+`evidence_chunks(id, workspace_id)`. Inserting a cross-workspace link
+(e.g., Workspace A diagnosis linked to Workspace B evidence) fails at the
+database level with an `IntegrityError`.
+
+Migration `02636bf480f9` adds `workspace_id` to both tables and creates the
+composite FKs. Migration verified on disposable database `ciq_audit`:
+`alembic upgrade head` → `02636bf480f9 (head)`, `downgrade base` → base,
+`upgrade head` → `02636bf480f9 (head)`. Disposable database cleaned up
+after verification.
 
 ## API health and readiness
 
@@ -149,7 +183,7 @@ health 200 {'status': 'ok', 'app': 'CIQ', 'version': '0.0.0'}
 ready 200 {'status': 'ready', 'database': 'ok', 'queue': 'ok'}
 ```
 
-## Test results (69 passed)
+## Test results (70 passed)
 
 ### Unit tests (domain types + dependency boundary)
 
@@ -186,18 +220,20 @@ $ uv run pytest tests/integration/test_persistence.py -v
 
 ```
 $ uv run pytest tests/integration/test_tenant_integrity.py -v
-11 passed
+13 passed
 - test_workspace_a_retrieves_own_repository
 - test_workspace_a_cannot_retrieve_workspace_b_repository
 - test_workflow_run_rejects_cross_workspace_repository (composite FK rejection)
 - test_evidence_chunk_rejects_cross_workspace_run (composite FK rejection)
 - test_evidence_chunk_rejects_cross_workspace_job (composite FK rejection)
 - test_webhook_delivery_rejects_cross_workspace_repository (composite FK rejection)
-- test_diagnosis_evidence_cross_workspace_not_surfaced (repository-layer scoping)
-- test_workflow_step_rejects_cross_workspace_access (repository-layer scoping)
+- test_diagnosis_evidence_rejects_cross_workspace_at_db_level (composite FK rejection)
 - test_diagnosis_evidence_allows_multiple_evidence_per_claim
 - test_diagnosis_evidence_rejects_duplicate_reference
+- test_workflow_step_rejects_cross_workspace_access (repository-layer scoping)
 - test_failure_fingerprint_rejects_cross_workspace_access
+- test_webhook_delivery_scoped_retrieval (repository-layer scoping)
+- test_webhook_delivery_dedup_exists_by_delivery_id (internal dedup)
 ```
 
 ### Property tests (Hypothesis)
@@ -211,7 +247,7 @@ $ uv run pytest tests/property/test_domain_properties.py -v
 
 ```
 $ uv run pytest -q
-69 passed
+70 passed
 ```
 
 ### Signature regression (Phase 0)
@@ -249,7 +285,7 @@ uv run ruff format --check .
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-69 passed
+70 passed
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches docs/contracts/openapi-v1.json
 docker compose config --quiet
@@ -306,16 +342,17 @@ FAILED→DIAGNOSING, RECEIVED→DIAGNOSING) are rejected by `is_valid_transition
 
 ## SQLAlchemy warning investigation (Task G)
 
-One benign `SAWarning: transaction already deassociated from connection`
-appears in test output. Root cause: `UnitOfWork.commit()` commits the
-connection-level transaction during test execution. When the fixture
-teardown calls `transaction.rollback()`, the transaction is already
-deassociated. The rollback is a harmless no-op on an already-committed
-transaction. All tests pass correctly; the warning is cosmetic only.
+`SAWarning: transaction already deassociated from connection` appears in test
+output. Root cause: `UnitOfWork.commit()` commits the connection-level
+transaction during test execution. When the fixture teardown calls
+`transaction.rollback()`, the transaction is already deassociated. The rollback
+is a harmless no-op on an already-committed transaction. All tests pass
+correctly; the warning is cosmetic only.
 
-Fix applied: `transaction.rollback()` called before `session.close()`
-in fixture teardown to minimize the deassociation window. Warning remains
-as a known benign artifact of SQLAlchemy's session/connection lifecycle.
+Fix applied: fixture no longer begins a connection-level transaction. Each
+test's `UnitOfWork.commit()` commits its own work through the session.
+Warning remains as a known benign artifact of SQLAlchemy's session/connection
+lifecycle.
 
 ## Secret audit
 
@@ -354,6 +391,7 @@ as a known benign artifact of SQLAlchemy's session/connection lifecycle.
 - `4e7b215` feat(db): add workspace, repository, run, evidence, diagnosis, and feedback models
 - `4274cfb` docs(verification): add Phase 1 verification gate
 - `543c5dc` fix(db): add tenant integrity constraints and multi-evidence diagnosis links
+- `22c9805` docs(verification): update Phase 1 verification with integrity audit results
 
 ## Frontend quality gates
 

@@ -398,6 +398,11 @@ class EvidenceChunk(Base):
         Index("ix_evidence_chunks_job_id", "workflow_job_id"),
         Index("ix_evidence_chunks_content_hash", "content_hash"),
         Index("ix_evidence_chunks_expires_at", "expires_at"),
+        UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_evidence_chunks_id_workspace_id",
+        ),
     )
 
 
@@ -436,6 +441,7 @@ class Diagnosis(Base):
     __tablename__ = "diagnoses"
 
     id: Mapped[UUIDPK]
+    workspace_id: Mapped[UUIDFK]
     workflow_run_id: Mapped[UUIDFK]
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     status: Mapped[DiagnosisStatus]
@@ -453,7 +459,15 @@ class Diagnosis(Base):
 
     __table_args__ = (
         ForeignKeyConstraint(["workflow_run_id"], ["workflow_runs.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["workflow_run_id", "workspace_id"],
+            ["workflow_runs.id", "workflow_runs.workspace_id"],
+            name="fk_diagnoses_run_workspace",
+            ondelete="CASCADE",
+        ),
         Index("ix_diagnoses_run_id", "workflow_run_id"),
+        Index("ix_diagnoses_workspace_id", "workspace_id"),
         Index(
             "ix_diagnoses_run_version",
             "workflow_run_id",
@@ -462,6 +476,11 @@ class Diagnosis(Base):
         ),
         Index("ix_diagnoses_status", "status"),
         Index("ix_diagnoses_created_at", "created_at"),
+        UniqueConstraint(
+            "id",
+            "workspace_id",
+            name="uq_diagnoses_id_workspace_id",
+        ),
     )
 
 
@@ -471,6 +490,7 @@ class DiagnosisEvidence(Base):
     __tablename__ = "diagnosis_evidence"
 
     id: Mapped[UUIDPK]
+    workspace_id: Mapped[UUIDFK]
     diagnosis_id: Mapped[UUIDFK]
     evidence_chunk_id: Mapped[UUIDFK]
     claim_key: Mapped[Str255]
@@ -480,6 +500,19 @@ class DiagnosisEvidence(Base):
     __table_args__ = (
         ForeignKeyConstraint(["diagnosis_id"], ["diagnoses.id"], ondelete="CASCADE"),
         ForeignKeyConstraint(["evidence_chunk_id"], ["evidence_chunks.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["diagnosis_id", "workspace_id"],
+            ["diagnoses.id", "diagnoses.workspace_id"],
+            name="fk_diagnosis_evidence_diagnosis_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_chunk_id", "workspace_id"],
+            ["evidence_chunks.id", "evidence_chunks.workspace_id"],
+            name="fk_diagnosis_evidence_evidence_workspace",
+            ondelete="CASCADE",
+        ),
         Index(
             "uq_diagnosis_evidence_diagnosis_evidence_claim",
             "diagnosis_id",
@@ -487,6 +520,7 @@ class DiagnosisEvidence(Base):
             "claim_key",
             unique=True,
         ),
+        Index("ix_diagnosis_evidence_workspace_id", "workspace_id"),
         Index("ix_diagnosis_evidence_evidence_chunk", "evidence_chunk_id"),
     )
 

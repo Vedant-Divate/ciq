@@ -49,11 +49,16 @@ def test_engine():
 
 @pytest.fixture
 def session(test_engine):
+    """Session bound to a connection without an outer transaction.
+
+    Each test manages its own transaction via UnitOfWork.commit()/rollback().
+    This avoids the SAWarning from rolling back an already-committed
+    transaction and guarantees test isolation: each test creates unique data,
+    so persistence between tests does not cause conflicts.
+    """
     connection = test_engine.connect()
-    transaction = connection.begin()
     session = Session(bind=connection)
     yield session
-    transaction.rollback()
     session.close()
     connection.close()
 
@@ -347,6 +352,7 @@ def test_evidence_chunk_and_diagnosis_insertion(session: Session) -> None:
             line_end=20,
         )
         diagnosis = uow.diagnoses.create(
+            workspace_id=ws.id,
             workflow_run_id=run.id,
             version=1,
             status="diagnosed",
@@ -371,6 +377,7 @@ def test_evidence_chunk_and_diagnosis_insertion(session: Session) -> None:
             token_usage_json=None,
         )
         uow.diagnosis_evidence.link(
+            workspace_id=ws.id,
             diagnosis_id=diagnosis.id,
             evidence_chunk_id=evidence.id,
             claim_key="dependency-error",

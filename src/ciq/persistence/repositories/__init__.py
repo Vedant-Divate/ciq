@@ -177,8 +177,21 @@ class WebhookDeliveryRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
-    def get_by_delivery_id(self, delivery_id: str) -> WebhookDelivery | None:
-        stmt = select(WebhookDelivery).where(WebhookDelivery.delivery_id == delivery_id)
+    def exists_by_delivery_id(self, delivery_id: str) -> bool:
+        """Internal dedup check: returns True if a delivery ID already exists.
+
+        This operation is intentionally unscoped: webhook deduplication happens
+        before repository/workspace routing is known. It returns only a boolean
+        and never exposes the full tenant-owned record.
+        """
+        stmt = select(WebhookDelivery.id).where(WebhookDelivery.delivery_id == delivery_id)
+        return self._session.execute(stmt).scalar_one_or_none() is not None
+
+    def get_by_delivery_id(self, *, workspace_id: UUID, delivery_id: str) -> WebhookDelivery | None:
+        stmt = select(WebhookDelivery).where(
+            WebhookDelivery.delivery_id == delivery_id,
+            WebhookDelivery.workspace_id == workspace_id,
+        )
         return self._session.execute(stmt).scalar_one_or_none()
 
     def create(
@@ -192,6 +205,7 @@ class WebhookDeliveryRepository:
         payload_sha256: str,
         status: str = "received",
         error_code: str | None = None,
+        received_at=None,
     ) -> WebhookDelivery:
         from ciq.domain.types import now_utc
 
@@ -203,7 +217,7 @@ class WebhookDeliveryRepository:
             action=action,
             payload_sha256=payload_sha256,
             status=status,
-            received_at=now_utc(),
+            received_at=received_at or now_utc(),
             error_code=error_code,
         )
         self._session.add(delivery)
@@ -434,20 +448,16 @@ class FailureFingerprintRepository:
         repository_id: UUID,
         workflow_id: int,
         signature_hash: str,
-        workspace_id: UUID | None = None,
+        workspace_id: UUID,
     ) -> FailureFingerprint | None:
-        conditions = [
+        stmt = select(FailureFingerprint).where(
             FailureFingerprint.repository_id == repository_id,
             FailureFingerprint.workflow_id == workflow_id,
             FailureFingerprint.signature_hash == signature_hash,
-        ]
-        if workspace_id is not None:
-            conditions.append(
-                FailureFingerprint.repository_id.in_(
-                    select(Repository.id).where(Repository.workspace_id == workspace_id)
-                )
-            )
-        stmt = select(FailureFingerprint).where(*conditions)
+            FailureFingerprint.repository_id.in_(
+                select(Repository.id).where(Repository.workspace_id == workspace_id)
+            ),
+        )
         return self._session.execute(stmt).scalar_one_or_none()
 
     def create(
@@ -489,6 +499,7 @@ class DiagnosisRepository:
     def create(
         self,
         *,
+        workspace_id: UUID,
         workflow_run_id: UUID,
         version: int,
         status: str,
@@ -504,6 +515,7 @@ class DiagnosisRepository:
         token_usage_json: dict[str, Any] | None,
     ) -> Diagnosis:
         diagnosis = Diagnosis(
+            workspace_id=workspace_id,
             workflow_run_id=workflow_run_id,
             version=version,
             status=status,
@@ -530,20 +542,16 @@ class DiagnosisEvidenceRepository:
     def get_by_diagnosis(
         self, *, workspace_id: UUID, diagnosis_id: UUID
     ) -> list[DiagnosisEvidence]:
-        stmt = (
-            select(DiagnosisEvidence)
-            .join(Diagnosis, DiagnosisEvidence.diagnosis_id == Diagnosis.id)
-            .join(WorkflowRun, Diagnosis.workflow_run_id == WorkflowRun.id)
-            .where(
-                DiagnosisEvidence.diagnosis_id == diagnosis_id,
-                WorkflowRun.workspace_id == workspace_id,
-            )
+        stmt = select(DiagnosisEvidence).where(
+            DiagnosisEvidence.diagnosis_id == diagnosis_id,
+            DiagnosisEvidence.workspace_id == workspace_id,
         )
         return list(self._session.execute(stmt).scalars())
 
     def link(
         self,
         *,
+        workspace_id: UUID,
         diagnosis_id: UUID,
         evidence_chunk_id: UUID,
         claim_key: str,
@@ -551,6 +559,7 @@ class DiagnosisEvidenceRepository:
         validation_note: str | None = None,
     ) -> DiagnosisEvidence:
         link = DiagnosisEvidence(
+            workspace_id=workspace_id,
             diagnosis_id=diagnosis_id,
             evidence_chunk_id=evidence_chunk_id,
             claim_key=claim_key,
