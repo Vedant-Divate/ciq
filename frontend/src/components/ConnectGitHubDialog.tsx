@@ -1,6 +1,7 @@
-import {useEffect, useRef} from 'react';
+import {useEffect, useMemo, useRef} from 'react';
 import {Link} from 'react-router-dom';
 import {ShieldCheck, X} from 'lucide-react';
+import {buildGithubAuthorizationUrl} from '@/src/lib/api';
 
 interface ConnectGitHubDialogProps {
   open: boolean;
@@ -9,6 +10,7 @@ interface ConnectGitHubDialogProps {
 
 export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const authorizationUrl = useMemo(() => buildGithubAuthorizationUrl(), []);
 
   useEffect(() => {
     if (!open) {
@@ -48,7 +50,7 @@ export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
           <div>
             <p className="text-xs font-medium text-slate-500">
-              Phase 0 preview · Visual only
+              GitHub App · read-only permissions
             </p>
             <h2
               id="connect-github-title"
@@ -70,15 +72,15 @@ export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
 
         <div id="connect-github-description" className="mt-4 space-y-4 text-sm text-slate-600">
           <p className="leading-relaxed">
-            GitHub App OAuth and webhook installation are not wired in this Phase 0
-            frontend shell. No credentials, tokens, or repository connections are
-            requested or stored.
+            Sign-in runs on the CIQ backend. The browser only receives an
+            opaque, HttpOnly session cookie — never a GitHub token, App private
+            key or installation token.
           </p>
 
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
               <ShieldCheck className="h-4 w-4 text-blue-700" aria-hidden="true" />
-              <span>Planned read-only permission model</span>
+              <span>Requested read-only permission model</span>
             </div>
             <ul className="mt-2.5 space-y-1.5 text-xs text-slate-600">
               <li>
@@ -90,11 +92,29 @@ export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
                 — List repositories selected during installation.
               </li>
               <li>
+                <span className="font-mono font-medium text-slate-800">contents:read</span>{' '}
+                — Read commit metadata and selected changed-file context.
+              </li>
+              <li>
+                <span className="font-mono font-medium text-slate-800">
+                  pull_requests:read
+                </span>{' '}
+                — Read linked pull request titles and numbers.
+              </li>
+              <li>
                 Never modifies repositories, reruns workflows, creates branches or
                 PRs, executes code, or guarantees a diagnosis.
               </li>
             </ul>
           </div>
+
+          {!authorizationUrl ? (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              Live sign-in needs a reachable CIQ backend. Set{' '}
+              <span className="font-mono">VITE_CIQ_API_BASE_URL</span> to enable it;
+              the bundled synthetic demo stays available without credentials.
+            </p>
+          ) : null}
         </div>
 
         <div className="mt-6 flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 pt-4">
@@ -108,10 +128,19 @@ export function ConnectGitHubDialog({open, onClose}: ConnectGitHubDialogProps) {
           <Link
             to="/app"
             onClick={onClose}
-            className="inline-flex min-h-10 items-center justify-center rounded-lg bg-[#171717] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-black focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+            className="inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
           >
             Open demo
           </Link>
+          {authorizationUrl ? (
+            <a
+              href={authorizationUrl}
+              onClick={onClose}
+              className="inline-flex min-h-10 items-center justify-center rounded-lg bg-[#171717] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-black focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap shrink-0"
+            >
+              Continue to GitHub
+            </a>
+          ) : null}
         </div>
       </div>
     </div>
