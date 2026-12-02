@@ -2,10 +2,19 @@
 
 The ``state`` parameter binds the authorization request to the browser session
 and prevents CSRF attacks. Each state token is single-use and short-lived.
+
+In addition to the state token itself, CIQ issues a separate ``ciq_oauth``
+cookie containing a random nonce when authorization starts. The state record
+stores only the hash of that nonce, and the callback rejects the exchange
+unless the browser presents the matching cookie. This binds the callback to
+the same browser that started the flow, which is the CSRF protection
+required for an OAuth redirect flow.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 import time
 from dataclasses import dataclass
@@ -13,15 +22,31 @@ from dataclasses import dataclass
 from ciq.config import get_settings
 
 
+def hash_nonce(nonce: str) -> str:
+    """Return the SHA-256 hex digest of a browser nonce."""
+
+    return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class OAuthState:
     state: str
     created_at: float
     redirect_after_auth: str | None = None  # where to redirect after login
+    browser_nonce_hash: str | None = None  # hash of the ciq_oauth cookie value
     used: bool = False
 
     def is_expired(self, ttl_seconds: float) -> bool:
         return time.time() - self.created_at > ttl_seconds
+
+    def matches_browser_nonce(self, nonce: str | None) -> bool:
+        """Return True when the presented nonce matches the stored hash."""
+
+        if self.browser_nonce_hash is None:
+            return True
+        if not nonce:
+            return False
+        return hmac.compare_digest(self.browser_nonce_hash, hash_nonce(nonce))
 
 
 class OAuthStateStore:
@@ -32,21 +57,22 @@ class OAuthStateStore:
 
     def __init__(self, ttl_seconds: float | None = None) -> None:
         settings = get_settings()
-        default_ttl = float(
-            settings.oauth_state_ttl_seconds
-            if hasattr(settings, "oauth_state_ttl_seconds")
-            else 600
-        )
+        default_ttl = float(settings.oauth_state_ttl_seconds)
         self._ttl = ttl_seconds if ttl_seconds is not None else default_ttl
         self._states: dict[str, OAuthState] = {}
 
-    def create(self, redirect_after_auth: str | None = None) -> str:
+    def create(
+        self,
+        redirect_after_auth: str | None = None,
+        browser_nonce: str | None = None,
+    ) -> str:
         state = secrets.token_urlsafe(32)
         now = time.time()
         self._states[state] = OAuthState(
             state=state,
             created_at=now,
             redirect_after_auth=redirect_after_auth,
+            browser_nonce_hash=hash_nonce(browser_nonce) if browser_nonce else None,
         )
         return state
 
@@ -67,6 +93,10 @@ class OAuthStateStore:
         expired = [sid for sid, data in self._states.items() if data.is_expired(self._ttl)]
         for sid in expired:
             del self._states[sid]
+
+    @property
+    def ttl_seconds(self) -> float:
+        return self._ttl
 
 
 _oauth_state_store: OAuthStateStore | None = None

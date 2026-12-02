@@ -44,6 +44,25 @@ class Settings(BaseSettings):
     session_secret: str = ""
     encryption_key: str = ""  # 32-byte Fernet key, base64-encoded
 
+    # Session lifetimes.
+    session_ttl_seconds: int = 86_400
+    oauth_state_ttl_seconds: int = 600
+
+    # Ingestion safety limits (Phase 2 uses the webhook body cap).
+    max_webhook_bytes: int = 1_048_576
+
+    # Cookie hardening. ``None`` means "derive from CIQ_ENV": Secure is
+    # enabled automatically outside development.
+    session_cookie_secure: bool | None = None
+
+    @property
+    def cookie_secure(self) -> bool:
+        """Return whether session cookies must carry the ``Secure`` attribute."""
+
+        if self.session_cookie_secure is not None:
+            return self.session_cookie_secure
+        return self.env.lower() not in {"development", "dev", "local", "test"}
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

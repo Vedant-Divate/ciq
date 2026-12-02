@@ -1,6 +1,47 @@
 {
   "components": {
     "schemas": {
+      "ConnectInstallationResponse": {
+        "additionalProperties": false,
+        "description": "Result of connecting a verified installation to a CIQ workspace.",
+        "properties": {
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryResponse"
+            },
+            "title": "Repositories",
+            "type": "array"
+          },
+          "workspace": {
+            "$ref": "#/components/schemas/WorkspaceSummaryResponse"
+          }
+        },
+        "required": [
+          "workspace",
+          "repositories"
+        ],
+        "title": "ConnectInstallationResponse",
+        "type": "object"
+      },
+      "DisconnectResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "disconnected": {
+            "title": "Disconnected",
+            "type": "boolean"
+          },
+          "workspace_id": {
+            "title": "Workspace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspace_id",
+          "disconnected"
+        ],
+        "title": "DisconnectResponse",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -38,6 +79,175 @@
         "title": "HealthResponse",
         "type": "object"
       },
+      "InstallationListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "installations": {
+            "items": {
+              "$ref": "#/components/schemas/InstallationResponse"
+            },
+            "title": "Installations",
+            "type": "array"
+          }
+        },
+        "required": [
+          "installations"
+        ],
+        "title": "InstallationListResponse",
+        "type": "object"
+      },
+      "InstallationResponse": {
+        "additionalProperties": false,
+        "description": "A GitHub App installation the signed-in user can administer.",
+        "properties": {
+          "account_login": {
+            "title": "Account Login",
+            "type": "string"
+          },
+          "account_type": {
+            "title": "Account Type",
+            "type": "string"
+          },
+          "app_id": {
+            "title": "App Id",
+            "type": "integer"
+          },
+          "installation_id": {
+            "title": "Installation Id",
+            "type": "integer"
+          },
+          "permissions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Permissions",
+            "type": "object"
+          },
+          "repository_selection": {
+            "title": "Repository Selection",
+            "type": "string"
+          },
+          "suspended": {
+            "title": "Suspended",
+            "type": "boolean"
+          },
+          "target_type": {
+            "title": "Target Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation_id",
+          "account_login",
+          "account_type",
+          "target_type",
+          "app_id",
+          "repository_selection",
+          "permissions",
+          "suspended"
+        ],
+        "title": "InstallationResponse",
+        "type": "object"
+      },
+      "MeResponse": {
+        "additionalProperties": false,
+        "description": "Response of ``GET /api/me``.",
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/UserSummary"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceSummaryResponse"
+            },
+            "title": "Workspaces",
+            "type": "array"
+          }
+        },
+        "required": [
+          "user",
+          "workspaces"
+        ],
+        "title": "MeResponse",
+        "type": "object"
+      },
+      "MonitoringUpdateRequest": {
+        "additionalProperties": false,
+        "description": "Request body for enabling/disable monitoring of one repository.",
+        "properties": {
+          "monitoring_enabled": {
+            "title": "Monitoring Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "monitoring_enabled"
+        ],
+        "title": "MonitoringUpdateRequest",
+        "type": "object"
+      },
+      "PermissionManifestResponse": {
+        "additionalProperties": false,
+        "description": "The exact read scopes shown to the user before installation.",
+        "properties": {
+          "app_slug": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Slug"
+          },
+          "guarantees": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Guarantees",
+            "type": "array"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionScope"
+            },
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes",
+          "guarantees"
+        ],
+        "title": "PermissionManifestResponse",
+        "type": "object"
+      },
+      "PermissionScope": {
+        "additionalProperties": false,
+        "description": "One read-only permission CIQ requests, and why it is needed.",
+        "properties": {
+          "access": {
+            "title": "Access",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "access",
+          "reason"
+        ],
+        "title": "PermissionScope",
+        "type": "object"
+      },
       "ReadyResponse": {
         "properties": {
           "database": {
@@ -71,6 +281,127 @@
           "queue"
         ],
         "title": "ReadyResponse",
+        "type": "object"
+      },
+      "RepositoryListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "repositories": {
+            "items": {
+              "$ref": "#/components/schemas/RepositoryResponse"
+            },
+            "title": "Repositories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "repositories"
+        ],
+        "title": "RepositoryListResponse",
+        "type": "object"
+      },
+      "RepositoryResponse": {
+        "additionalProperties": false,
+        "description": "An installed repository inside a workspace.",
+        "properties": {
+          "default_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Branch"
+          },
+          "full_name": {
+            "title": "Full Name",
+            "type": "string"
+          },
+          "github_repo_id": {
+            "title": "Github Repo Id",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen At"
+          },
+          "monitoring_enabled": {
+            "title": "Monitoring Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "owner": {
+            "title": "Owner",
+            "type": "string"
+          },
+          "private": {
+            "title": "Private",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "github_repo_id",
+          "owner",
+          "name",
+          "full_name",
+          "private",
+          "monitoring_enabled"
+        ],
+        "title": "RepositoryResponse",
+        "type": "object"
+      },
+      "UserSummary": {
+        "additionalProperties": false,
+        "description": "The signed-in CIQ user.",
+        "properties": {
+          "avatar_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Avatar Url"
+          },
+          "github_login": {
+            "title": "Github Login",
+            "type": "string"
+          },
+          "github_user_id": {
+            "title": "Github User Id",
+            "type": "integer"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "github_user_id",
+          "github_login"
+        ],
+        "title": "UserSummary",
         "type": "object"
       },
       "ValidationError": {
@@ -112,6 +443,75 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "WorkspaceListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceSummaryResponse"
+            },
+            "title": "Workspaces",
+            "type": "array"
+          }
+        },
+        "required": [
+          "workspaces"
+        ],
+        "title": "WorkspaceListResponse",
+        "type": "object"
+      },
+      "WorkspaceSummaryResponse": {
+        "additionalProperties": false,
+        "description": "A CIQ workspace (one GitHub App installation).",
+        "properties": {
+          "account_login": {
+            "title": "Account Login",
+            "type": "string"
+          },
+          "account_type": {
+            "title": "Account Type",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "installation_id": {
+            "title": "Installation Id",
+            "type": "integer"
+          },
+          "monitored_repository_count": {
+            "title": "Monitored Repository Count",
+            "type": "integer"
+          },
+          "repository_count": {
+            "title": "Repository Count",
+            "type": "integer"
+          },
+          "role": {
+            "description": "admin | member",
+            "title": "Role",
+            "type": "string"
+          },
+          "status": {
+            "description": "active | suspended | removed | permissions_changed | needs_reauth",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "installation_id",
+          "account_login",
+          "account_type",
+          "status",
+          "role",
+          "repository_count",
+          "monitored_repository_count"
+        ],
+        "title": "WorkspaceSummaryResponse",
+        "type": "object"
       }
     }
   },
@@ -121,10 +521,10 @@
   },
   "openapi": "3.1.0",
   "paths": {
-    "/api/auth/auth/github/callback": {
+    "/api/auth/github/callback": {
       "get": {
         "description": "GitHub OAuth callback.\n\nExchanges the authorization code for a user access token, creates or\nupdates the CIQ user record, and establishes a server-side session.",
-        "operationId": "github_auth_callback_api_auth_auth_github_callback_get",
+        "operationId": "github_auth_callback_api_auth_github_callback_get",
         "parameters": [
           {
             "in": "query",
@@ -211,13 +611,16 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Github Auth Callback"
+        "summary": "Github Auth Callback",
+        "tags": [
+          "auth"
+        ]
       }
     },
-    "/api/auth/auth/github/start": {
+    "/api/auth/github/start": {
       "get": {
-        "description": "Start GitHub App user authorization.\n\nRedirects the user to GitHub to authorize CIQ. The optional ``redirect_to``\nquery parameter is stored in the single-use state token and used after\nauthorization to redirect the user back after successful authorization.",
-        "operationId": "github_auth_start_api_auth_auth_github_start_get",
+        "description": "Start GitHub App user authorization.\n\nRedirects the user to GitHub to authorize CIQ. A short-lived\n``ciq_oauth`` cookie binds the callback to this browser; the optional\n``redirect_to`` parameter is stored in the single-use state token and is\nonly honoured for same-origin relative paths.",
+        "operationId": "github_auth_start_api_auth_github_start_get",
         "parameters": [
           {
             "in": "query",
@@ -256,49 +659,30 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Github Auth Start"
+        "summary": "Github Auth Start",
+        "tags": [
+          "auth"
+        ]
       }
     },
-    "/api/auth/auth/logout": {
+    "/api/auth/logout": {
       "post": {
-        "description": "Log out the current user (invalidate session).",
-        "operationId": "auth_logout_api_auth_auth_logout_post",
+        "description": "Log out the current user (invalidate the server-side session).",
+        "operationId": "auth_logout_api_auth_logout_post",
         "responses": {
           "200": {
             "content": {
               "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Auth Logout Api Auth Auth Logout Post",
-                  "type": "object"
-                }
+                "schema": {}
               }
             },
             "description": "Successful Response"
           }
         },
-        "summary": "Auth Logout"
-      }
-    },
-    "/api/auth/auth/me": {
-      "get": {
-        "description": "Return the currently authenticated user (from session cookie).",
-        "operationId": "auth_me_api_auth_auth_me_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Auth Me Api Auth Auth Me Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Auth Me"
+        "summary": "Auth Logout",
+        "tags": [
+          "auth"
+        ]
       }
     },
     "/api/health": {
@@ -322,6 +706,115 @@
         ]
       }
     },
+    "/api/installations": {
+      "get": {
+        "description": "List the GitHub App installations the signed-in user can administer.",
+        "operationId": "list_installations_api_installations_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallationListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Installations",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/installations/{installation_id}/connect": {
+      "post": {
+        "description": "Verify an installation and map it to a CIQ workspace.\n\nThe installation id in the path is untrusted: the service verifies it\nagainst ``GET /user/installations`` for the signed-in user before any\nworkspace or repository row is written.",
+        "operationId": "connect_installation_api_installations__installation_id__connect_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "title": "Installation Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectInstallationResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Connect Installation",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/me": {
+      "get": {
+        "description": "Return the current user and the workspaces they can access.",
+        "operationId": "me_api_me_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Me",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/permissions": {
+      "get": {
+        "description": "Return the exact read scopes CIQ requests, and its read-only promises.",
+        "operationId": "permissions_api_permissions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PermissionManifestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Permissions",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
     "/api/ready": {
       "get": {
         "operationId": "ready_api_ready_get",
@@ -340,6 +833,268 @@
         "summary": "Ready",
         "tags": [
           "ops"
+        ]
+      }
+    },
+    "/api/workspaces": {
+      "get": {
+        "description": "List the workspaces the signed-in user can access.",
+        "operationId": "list_workspaces_api_workspaces_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Workspaces",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/workspaces/{workspace_id}": {
+      "get": {
+        "description": "Return one workspace the signed-in user is a member of.",
+        "operationId": "get_workspace_api_workspaces__workspace_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Workspace",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/workspaces/{workspace_id}/disconnect": {
+      "post": {
+        "description": "Disconnect the signed-in user from a workspace.\n\nThis revokes the CIQ-side access only. Uninstalling the GitHub App stays\na GitHub-side action and is handled by the installation webhook.",
+        "operationId": "disconnect_workspace_api_workspaces__workspace_id__disconnect_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisconnectResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Disconnect Workspace",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/workspaces/{workspace_id}/repositories": {
+      "get": {
+        "description": "List the repositories installed in a workspace.",
+        "operationId": "list_repositories_api_workspaces__workspace_id__repositories_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Repositories",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/workspaces/{workspace_id}/repositories/{repository_id}": {
+      "patch": {
+        "description": "Enable or disable monitoring for one repository of a workspace.",
+        "operationId": "update_repository_monitoring_api_workspaces__workspace_id__repositories__repository_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repository_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Repository Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MonitoringUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Repository Monitoring",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/workspaces/{workspace_id}/sync": {
+      "post": {
+        "description": "Re-synchronise the repositories of a workspace from GitHub.",
+        "operationId": "sync_repositories_api_workspaces__workspace_id__sync_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sync Repositories",
+        "tags": [
+          "workspaces"
         ]
       }
     }
