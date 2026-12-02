@@ -53,10 +53,10 @@ def test_engine():
 def session(test_engine):
     connection = test_engine.connect()
     transaction = connection.begin()
-    session = Session(bind=connection)
+    session = Session(bind=connection, join_transaction_mode="create_savepoint")
     yield session
-    transaction.rollback()
     session.close()
+    transaction.rollback()
     connection.close()
 
 

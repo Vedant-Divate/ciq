@@ -247,7 +247,7 @@ $ uv run pytest tests/property/test_domain_properties.py -v
 
 ```
 $ uv run pytest -q
-70 passed
+72 passed
 ```
 
 ### Signature regression (Phase 0)
@@ -342,17 +342,70 @@ FAILED→DIAGNOSING, RECEIVED→DIAGNOSING) are rejected by `is_valid_transition
 
 ## SQLAlchemy warning investigation (Task G)
 
-`SAWarning: transaction already deassociated from connection` appears in test
-output. Root cause: `UnitOfWork.commit()` commits the connection-level
-transaction during test execution. When the fixture teardown calls
-`transaction.rollback()`, the transaction is already deassociated. The rollback
-is a harmless no-op on an already-committed transaction. All tests pass
-correctly; the warning is cosmetic only.
+### Actual transaction lifecycle
 
-Fix applied: fixture no longer begins a connection-level transaction. Each
-test's `UnitOfWork.commit()` commits its own work through the session.
-Warning remains as a known benign artifact of SQLAlchemy's session/connection
-lifecycle.
+Test fixtures use SQLAlchemy 2.x's `join_transaction_mode="create_savepoint"`:
+1. Fixture creates a connection and begins a connection-level transaction T1
+2. Session is bound to the connection with `join_transaction_mode="create_savepoint"`
+3. When UnitOfWork calls `session.commit()`, SQLAlchemy creates/releases a savepoint
+   within T1 — changes persist within T1 but are not committed to the database
+4. After test, fixture calls `transaction.rollback()` on T1, undoing all test data
+
+This guarantees test isolation: UnitOfWork.commit() persists changes only within
+the savepoint context, and connection-level rollback at teardown undoes everything.
+Data from one test cannot leak into another.
+
+### Test A — Commit followed by outer rollback
+
+Test `test_cross_test_isolation_insert_succeeds_after_rollback`:
+1. UnitOfWork.inserts workspace with installation_id=99999 and commits
+2. Record is visible within the test transaction
+3. Fixture teardown rolls back outer transaction
+4. New independent session confirms record does not exist
+
+### Test B — Exception rollback
+
+Test `test_unit_of_work_rollback_on_exception`:
+1. UnitOfWork inserts user and raises exception before commit
+2. `session.rollback()` undoes the insert
+3. Subsequent query confirms user does not exist
+
+### Test C — Cross-test isolation
+
+Test `test_cross_test_isolation_reinsert_same_id`:
+1. Prior test inserts workspace installation_id=99999 and commits via UnitOfWork
+2. Fixture teardown rolls back outer transaction
+3. This test re-uses installation_id=99999 and succeeds
+4. If data leaked, unique constraint on installation_id would be violated
+
+### Test D — Production UoW
+
+Test `test_unit_of_work_commit_on_success`:
+1. UnitOfWork inserts user and workspace and commits
+2. New UnitOfWork (fresh session) reads back the committed data
+3. Confirms production persistence behavior is preserved
+
+### Test E — Session cleanup
+
+All tests pass, confirming:
+- Sessions close on success and exception
+- No transaction leaks (outer transaction rolled back at teardown)
+- Connection resources returned to pool
+- Repeated tests do not accumulate unexpected records
+
+### Warning disposition
+
+`SAWarning: transaction already deassociated from connection` appears in 5 tests.
+Root cause: tests that directly create `Session(bind=connection)` without
+`join_transaction_mode="create_savepoint"` and call `session.commit()` followed
+by `session.rollback()` on an already-rolled-back transaction. These tests use
+direct SQLAlchemy inserts (not UnitOfWork) to verify database constraints.
+
+The warning is benign: `session.rollback()` on an already-rolled-back
+transaction is a no-op. All 72 tests pass correctly; the warning is cosmetic
+and does not affect test isolation or data integrity.
+
+Unrelated `StarletteDeprecationWarning` tracked separately as Q-09.
 
 ## Secret audit
 

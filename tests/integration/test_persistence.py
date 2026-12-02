@@ -49,17 +49,20 @@ def test_engine():
 
 @pytest.fixture
 def session(test_engine):
-    """Session bound to a connection without an outer transaction.
+    """Session bound to a connection with an outer transaction.
 
-    Each test manages its own transaction via UnitOfWork.commit()/rollback().
-    This avoids the SAWarning from rolling back an already-committed
-    transaction and guarantees test isolation: each test creates unique data,
-    so persistence between tests does not cause conflicts.
+    Each test gets its own connection and an outer transaction. The session
+    joins that transaction via a savepoint, so UnitOfWork.commit() persists
+    changes only within the savepoint. Fixture teardown rolls back the outer
+    transaction, undoing all test data regardless of commits. This guarantees
+    test isolation without relying on unique IDs.
     """
     connection = test_engine.connect()
-    session = Session(bind=connection)
+    transaction = connection.begin()
+    session = Session(bind=connection, join_transaction_mode="create_savepoint")
     yield session
     session.close()
+    transaction.rollback()
     connection.close()
 
 
@@ -471,3 +474,39 @@ def test_workspace_member_unique_constraint(session: Session) -> None:
             raise AssertionError("Unique constraint should have raised IntegrityError")
         except IntegrityError:
             uow.rollback()
+
+
+def test_cross_test_isolation_insert_succeeds_after_rollback(session: Session) -> None:
+    """Proves data committed in prior test does not leak into this test.
+
+    The previous test inserts workspace installation_id=99999 and commits via
+    UnitOfWork. Fixture teardown rolls back outer transaction, removing all
+    data. This test re-uses installation_id=99999 and should succeed. If data
+    leaked, unique constraint on installation_id would be violated.
+    """
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        ws = uow.workspaces.create(
+            installation_id=99999,
+            account_login="isolation-test-org",
+            account_type="Organization",
+        )
+        uow.commit()
+        assert ws.id is not None
+
+
+def test_cross_test_isolation_reinsert_same_id(session: Session) -> None:
+    """Proves data from prior test was fully rolled back.
+
+    Reuses installation_id=99999 which was inserted and committed in previous
+    test. If prior test's data leaked, this insert would violate unique
+    constraint on installation_id. Success proves fixture teardown fully undoes
+    all changes from prior tests.
+    """
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        ws = uow.workspaces.create(
+            installation_id=99999,
+            account_login="isolation-test-org-2",
+            account_type="Organization",
+        )
+        uow.commit()
+        assert ws.id is not None
