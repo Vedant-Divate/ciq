@@ -210,6 +210,6 @@ def test_schema_drift_check_matches_generated() -> None:
     )
     committed = json.loads(schema_path.read_text(encoding="utf-8"))
 
-    assert (
-        committed == generated
-    ), "Schema drift detected: committed schema does not match generated schema"
+    assert committed == generated, (
+        "Schema drift detected: committed schema does not match generated schema"
+    )
