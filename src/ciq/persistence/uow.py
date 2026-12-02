@@ -27,6 +27,7 @@ from ciq.persistence.repositories import (
     RepositoryRepository,
     RetentionStateRepository,
     UserRepository,
+    UserTokenRepository,
     WebhookDeliveryRepository,
     WorkflowJobRepository,
     WorkflowRunRepository,
@@ -43,6 +44,7 @@ class UnitOfWork:
         self._session = session
         self._close_on_exit = close_on_exit
         self.users = UserRepository(session)
+        self.user_tokens = UserTokenRepository(session)
         self.workspaces = WorkspaceRepository(session)
         self.workspace_members = WorkspaceMemberRepository(session)
         self.repositories = RepositoryRepository(session)
@@ -61,6 +63,15 @@ class UnitOfWork:
     def commit(self) -> None:
         """Commit the current transaction."""
         self._session.commit()
+
+    @property
+    def session(self) -> Session:
+        """The underlying SQLAlchemy session.
+
+        Exposed for the rare cases where a service must attach an ORM
+        instance directly (for example after a repository lookup).
+        """
+        return self._session
 
     def rollback(self) -> None:
         """Roll back the current transaction."""

@@ -24,6 +24,7 @@ from ciq.persistence.models import (
     Repository,
     RetentionStateModel,
     User,
+    UserToken,
     WebhookDelivery,
     WorkflowJob,
     WorkflowRun,
@@ -68,6 +69,60 @@ class UserRepository:
         self._session.flush()
 
 
+class UserTokenRepository:
+    """Repository for encrypted OAuth tokens.
+
+    Only ciphertext is stored. The plaintext access/refresh token never
+    reaches the database, a log line or an API response.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def get_by_user(self, *, user_id: UUID, provider: str = "github") -> UserToken | None:
+        stmt = select(UserToken).where(
+            UserToken.user_id == user_id,
+            UserToken.provider == provider,
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def upsert(
+        self,
+        *,
+        user_id: UUID,
+        provider: str,
+        access_token_encrypted: str,
+        refresh_token_encrypted: str | None,
+        expires_at=None,
+        scopes: str | None = None,
+        key_version: str = "v1",
+    ) -> UserToken:
+        from ciq.domain.types import now_utc
+
+        token = self.get_by_user(user_id=user_id, provider=provider)
+        now = now_utc()
+        if token is None:
+            token = UserToken(
+                user_id=user_id,
+                provider=provider,
+                access_token_encrypted=access_token_encrypted,
+                refresh_token_encrypted=refresh_token_encrypted,
+                expires_at=expires_at,
+                scopes=scopes,
+                key_version=key_version,
+            )
+        else:
+            token.access_token_encrypted = access_token_encrypted
+            token.refresh_token_encrypted = refresh_token_encrypted
+            token.expires_at = expires_at
+            token.scopes = scopes
+            token.key_version = key_version
+            token.updated_at = now
+        self._session.add(token)
+        self._session.flush()
+        return token
+
+
 class WorkspaceRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -93,6 +148,38 @@ class WorkspaceRepository:
             account_type=account_type,
             status=status,
         )
+        self._session.add(workspace)
+        self._session.flush()
+        return workspace
+
+    def list_for_user(self, user_id: UUID) -> list[Workspace]:
+        """List workspaces the user is an active member of."""
+
+        stmt = (
+            select(Workspace)
+            .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
+            .where(
+                WorkspaceMember.user_id == user_id,
+                WorkspaceMember.revoked_at.is_(None),
+            )
+            .order_by(Workspace.created_at)
+        )
+        return list(self._session.execute(stmt).scalars())
+
+    def update_status(
+        self,
+        *,
+        workspace_id: UUID,
+        status: str,
+        uninstalled_at=None,
+    ) -> Workspace:
+        """Update the integration status of a workspace."""
+
+        workspace = self.get_by_id(workspace_id)
+        if workspace is None:
+            raise LookupError(f"Workspace {workspace_id} not found")
+        workspace.status = status
+        workspace.uninstalled_at = uninstalled_at
         self._session.add(workspace)
         self._session.flush()
         return workspace
@@ -126,6 +213,47 @@ class WorkspaceMemberRepository:
             WorkspaceMember.user_id == user_id,
         )
         return self._session.execute(stmt).scalar_one_or_none()
+
+    def list_for_user(self, user_id: UUID) -> list[WorkspaceMember]:
+        """List active memberships of a user across all workspaces."""
+
+        stmt = select(WorkspaceMember).where(
+            WorkspaceMember.user_id == user_id,
+            WorkspaceMember.revoked_at.is_(None),
+        )
+        return list(self._session.execute(stmt).scalars())
+
+    def list_for_workspace(self, workspace_id: UUID) -> list[WorkspaceMember]:
+        stmt = select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id)
+        return list(self._session.execute(stmt).scalars())
+
+    def revoke(self, *, workspace_id: UUID, user_id: UUID, revoked_at=None) -> bool:
+        """Revoke one membership. Returns True when a row was updated."""
+
+        from ciq.domain.types import now_utc
+
+        member = self.find_by_user_and_workspace(workspace_id, user_id)
+        if member is None:
+            return False
+        member.revoked_at = revoked_at or now_utc()
+        self._session.add(member)
+        self._session.flush()
+        return True
+
+    def revoke_all_for_workspace(self, *, workspace_id: UUID, revoked_at=None) -> int:
+        """Revoke every membership of a workspace. Returns the number revoked."""
+
+        from ciq.domain.types import now_utc
+
+        members = [
+            member for member in self.list_for_workspace(workspace_id) if member.revoked_at is None
+        ]
+        timestamp = revoked_at or now_utc()
+        for member in members:
+            member.revoked_at = timestamp
+            self._session.add(member)
+        self._session.flush()
+        return len(members)
 
 
 class RepositoryRepository:
@@ -171,6 +299,96 @@ class RepositoryRepository:
         self._session.add(repo)
         self._session.flush()
         return repo
+
+    def list_by_workspace(self, workspace_id: UUID) -> list[Repository]:
+        stmt = (
+            select(Repository)
+            .where(Repository.workspace_id == workspace_id)
+            .order_by(Repository.full_name)
+        )
+        return list(self._session.execute(stmt).scalars())
+
+    def upsert_from_github(
+        self,
+        *,
+        workspace_id: UUID,
+        github_repo_id: int,
+        owner: str,
+        name: str,
+        full_name: str,
+        default_branch: str | None = None,
+        private: bool = False,
+    ) -> tuple[Repository, bool]:
+        """Insert or refresh a repository from GitHub metadata.
+
+        Returns ``(repository, created)``. Existing rows keep their
+        ``monitoring_enabled`` flag: a sync must never silently enable or
+        disable monitoring for the user.
+        """
+        from ciq.domain.types import now_utc
+
+        repo = self.get_by_github_id(workspace_id=workspace_id, github_repo_id=github_repo_id)
+        if repo is None:
+            repo = self.create(
+                workspace_id=workspace_id,
+                github_repo_id=github_repo_id,
+                owner=owner,
+                name=name,
+                full_name=full_name,
+                default_branch=default_branch,
+                private=private,
+            )
+            created = True
+        else:
+            repo.owner = owner
+            repo.name = name
+            repo.full_name = full_name
+            repo.default_branch = default_branch
+            repo.private = private
+            repo.last_seen_at = now_utc()
+            self._session.add(repo)
+            self._session.flush()
+            created = False
+        return repo, created
+
+    def set_monitoring(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID,
+        monitoring_enabled: bool,
+    ) -> Repository | None:
+        repo = self.get_by_id(workspace_id=workspace_id, repository_id=repository_id)
+        if repo is None:
+            return None
+        repo.monitoring_enabled = monitoring_enabled
+        self._session.add(repo)
+        self._session.flush()
+        return repo
+
+    def disable_monitoring_except(
+        self,
+        *,
+        workspace_id: UUID,
+        github_repo_ids: set[int],
+    ) -> int:
+        """Disable monitoring for repositories that are no longer installed.
+
+        Rows are never deleted here: the repository record stays for audit and
+        retention purposes, only the monitoring flag is cleared.
+        """
+        repos = self.list_by_workspace(workspace_id)
+        changed = 0
+        for repo in repos:
+            if repo.github_repo_id in github_repo_ids:
+                continue
+            if repo.monitoring_enabled:
+                repo.monitoring_enabled = False
+                self._session.add(repo)
+                changed += 1
+        if changed:
+            self._session.flush()
+        return changed
 
 
 class WebhookDeliveryRepository:

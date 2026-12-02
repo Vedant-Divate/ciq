@@ -1,7 +1,8 @@
-"""Isolated GitHub webhook signature helper (Phase 0 spike).
+"""GitHub webhook signature verification.
 
-This is not the Phase 3 webhook receiver. It only proves raw-body HMAC-SHA256
-validation with constant-time comparison.
+Shared helper for the GitHub webhook receivers. The signature is computed
+over the **raw** request body with HMAC-SHA256 and compared in constant
+time, as required by PROJECT.md Section 6.6.
 """
 
 import hashlib
@@ -18,6 +19,8 @@ def verify_signature(raw_body: bytes, signature_header: str | None, secret: str)
         return False
     supplied = signature_header[len("sha256=") :]
     if len(supplied) != 64 or any(char not in HEX_DIGITS for char in supplied):
+        return False
+    if not secret:
         return False
     expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, supplied)

@@ -9,7 +9,7 @@ Handles authenticated communication with the GitHub REST API on behalf of:
 
 No access token, installation token or private key is ever logged or returned
 to the caller beyond the lightweight token string required for a single
-request.
+request. Installation tokens are minted just-in-time and never persisted.
 """
 
 from __future__ import annotations
@@ -25,6 +25,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
 from ciq.config import get_settings
+
+GITHUB_API_BASE_URL = "https://api.github.com"
+GITHUB_OAUTH_BASE_URL = "https://github.com"
+GITHUB_API_VERSION = "2022-11-28"
 
 
 class GitHubClientError(RuntimeError):
@@ -43,11 +47,32 @@ class GitHubUnauthorized(GitHubClientError):
     """Raised when the GitHub API rejects credentials (401/403)."""
 
 
+class GitHubTransientError(GitHubClientError):
+    """Raised when GitHub returns a temporary failure (5xx or transport error)."""
+
+
 @dataclass(frozen=True)
 class GitHubAppCredentials:
     app_id: int
     private_key_pem: bytes
     webhook_secret: str | None = None
+
+
+def _raise_for_status(response: httpx.Response, context: str) -> None:
+    """Map a GitHub HTTP response onto the CIQ client error hierarchy."""
+
+    status = response.status_code
+    if status < 400:
+        return
+    if status == 404:
+        raise GitHubNotFound(f"{context}: not found (404)")
+    if status in (401, 403):
+        raise GitHubUnauthorized(f"{context}: rejected by GitHub ({status})")
+    if status == 429:
+        raise GitHubRateLimited(f"{context}: rate limited (429)")
+    if status >= 500:
+        raise GitHubTransientError(f"{context}: GitHub server error ({status})")
+    raise GitHubClientError(f"{context}: unexpected GitHub status ({status})")
 
 
 class GitHubAppClient:
@@ -58,17 +83,28 @@ class GitHubAppClient:
     Installation tokens are never stored persistently.
     """
 
-    def __init__(self, app_id: int, private_key_pem: bytes) -> None:
+    def __init__(
+        self,
+        app_id: int,
+        private_key_pem: bytes,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self._app_id = app_id
         self._private_key = serialization.load_pem_private_key(private_key_pem, password=None)
+        self._owns_client = transport is None
         self._client = httpx.Client(
-            base_url="https://api.github.com",
+            base_url=GITHUB_API_BASE_URL,
             timeout=30.0,
             headers={
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "CIQ",
             },
+            transport=transport,
         )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def _jwt(self) -> str:
         now = int(time.time())
@@ -92,7 +128,7 @@ class GitHubAppClient:
     def _headers(self, token: str | None = None) -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
             "User-Agent": "CIQ",
         }
         if token:
@@ -102,33 +138,50 @@ class GitHubAppClient:
     def get_installation_token(self, installation_id: int) -> tuple[str, int]:
         """Mint a short-lived installation access token.
 
-        Returns (token, expires_in_seconds). The token is NOT persisted.
+        Returns ``(token, expires_at_epoch_seconds)``. The token is NOT
+        persisted and must not leave the request that uses it.
         """
         response = self._client.post(
             f"/app/installations/{installation_id}/access_tokens",
             headers=self._headers(self._jwt()),
         )
-        if response.status_code != 201:
-            raise GitHubClientError(f"Failed to mint installation token: {response.status_code}")
+        _raise_for_status(response, "Mint installation token")
         data = response.json()
-        return data["token"], int(data.get("expires_at", "0") or 0)
+        token = data.get("token")
+        if not token:
+            raise GitHubClientError("Mint installation token: response contained no token")
+        expires_at = int(data.get("expires_at") or 0)
+        return token, expires_at
 
     def get_installation(self, installation_id: int) -> dict[str, Any]:
         response = self._client.get(
             f"/app/installations/{installation_id}",
             headers=self._headers(self._jwt()),
         )
-        if response.status_code == 404:
-            raise GitHubNotFound(f"Installation {installation_id} not found")
-        if response.status_code != 200:
-            raise GitHubClientError(f"GET installation {installation_id}: {response.status_code}")
+        _raise_for_status(response, f"GET installation {installation_id}")
         return response.json()
 
     def get_installations(self) -> list[dict[str, Any]]:
         response = self._client.get("/app/installations", headers=self._headers(self._jwt()))
-        if response.status_code != 200:
-            raise GitHubClientError(f"GET /app/installations: {response.status_code}")
+        _raise_for_status(response, "GET /app/installations")
         return response.json().get("installations", [])
+
+    def get_installation_repositories(self, installation_id: int) -> list[dict[str, Any]]:
+        """List repositories available to an installation.
+
+        Mints a short-lived installation token, then pages through
+        ``GET /installation/repositories``. The token stays in memory only.
+        """
+        token, _ = self.get_installation_token(installation_id)
+        repositories: list[dict[str, Any]] = []
+        url: str | None = "/installation/repositories?per_page=100"
+        while url:
+            response = self._client.get(url, headers=self._headers(token))
+            _raise_for_status(response, f"GET installation repositories {installation_id}")
+            payload = response.json()
+            repositories.extend(payload.get("repositories", []))
+            url = response.links.get("next", {}).get("url")
+        return repositories
 
 
 class GitHubUserClient:
@@ -139,57 +192,60 @@ class GitHubUserClient:
     authenticated GitHub user (e.g. ``/user``, ``/user/installations``).
     """
 
-    def __init__(self, access_token: str) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._owns_client = transport is None
         self._client = httpx.Client(
-            base_url="https://api.github.com",
+            base_url=GITHUB_API_BASE_URL,
             timeout=30.0,
             headers={
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
                 "User-Agent": "CIQ",
             },
+            transport=transport,
         )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     def get_user(self) -> dict[str, Any]:
         response = self._client.get("/user")
-        if response.status_code == 401:
-            raise GitHubUnauthorized("GitHub user token invalid or expired")
-        if response.status_code != 200:
-            raise GitHubClientError(f"GET /user: {response.status_code}")
+        _raise_for_status(response, "GET /user")
         return response.json()
 
     def get_user_installations(self) -> list[dict[str, Any]]:
-        response = self._client.get("/user/installations")
-        if response.status_code == 401:
-            raise GitHubUnauthorized("GitHub user token invalid or expired")
-        if response.status_code != 200:
-            raise GitHubClientError(f"GET /user/installations: {response.status_code}")
-        return response.json().get("installations", [])
+        """List installations the authenticated user can administer."""
+        installations: list[dict[str, Any]] = []
+        url: str | None = "/user/installations?per_page=100"
+        while url:
+            response = self._client.get(url)
+            _raise_for_status(response, "GET /user/installations")
+            payload = response.json()
+            installations.extend(payload.get("installations", []))
+            url = response.links.get("next", {}).get("url")
+        return installations
 
     def get_installation_repositories(self, installation_id: int) -> list[dict[str, Any]]:
         """List repositories accessible to the given installation."""
-        repos: list[dict[str, Any]] = []
-        url = f"/user/installations/{installation_id}/repositories"
+        repositories: list[dict[str, Any]] = []
+        url: str | None = f"/user/installations/{installation_id}/repositories?per_page=100"
         while url:
             response = self._client.get(url)
-            if response.status_code == 401:
-                raise GitHubUnauthorized("GitHub user token invalid or expired")
-            if response.status_code != 200:
-                raise GitHubClientError(f"GET {url}: {response.status_code}")
-            data = response.json()
-            repos.extend(data.get("repositories", []))
+            _raise_for_status(response, f"GET user installation repositories {installation_id}")
+            payload = response.json()
+            repositories.extend(payload.get("repositories", []))
             url = response.links.get("next", {}).get("url")
-        return repos
+        return repositories
 
     def get_repository(self, installation_id: int, repo_id: int) -> dict[str, Any]:
         response = self._client.get(f"/user/installations/{installation_id}/repositories/{repo_id}")
-        if response.status_code == 404:
-            raise GitHubNotFound(
-                f"Repository {repo_id} not found in installation {installation_id}"
-            )
-        if response.status_code != 200:
-            raise GitHubClientError(f"GET repository {repo_id}: {response.status_code}")
+        _raise_for_status(response, f"GET repository {repo_id}")
         return response.json()
 
 
@@ -206,18 +262,68 @@ class GitHubClient:
         private_key_pem: bytes,
         client_id: str,
         client_secret: str,
+        api_transport: httpx.BaseTransport | None = None,
+        oauth_transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._app_client = GitHubAppClient(app_id, private_key_pem)
+        self._app_client = GitHubAppClient(app_id, private_key_pem, transport=api_transport)
         self._client_id = client_id
         self._client_secret = client_secret
-        self._user_client: GitHubUserClient | None = None
+        self._api_transport = api_transport
+        self._owns_oauth_client = oauth_transport is None
+        self._oauth_client = httpx.Client(
+            base_url=GITHUB_OAUTH_BASE_URL,
+            timeout=30.0,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "CIQ",
+            },
+            transport=oauth_transport,
+        )
 
     @property
     def app_client(self) -> GitHubAppClient:
         return self._app_client
 
     def user_client(self, access_token: str) -> GitHubUserClient:
-        return GitHubUserClient(access_token)
+        return GitHubUserClient(access_token, transport=self._api_transport)
+
+    def exchange_code(self, code: str, redirect_uri: str) -> dict[str, Any]:
+        """Exchange an OAuth authorization code for a user access token.
+
+        The returned mapping may contain ``access_token``, ``refresh_token``,
+        ``expires_in`` and ``scope``. GitHub error payloads are converted into
+        ``GitHubClientError`` without echoing the secret response body.
+        """
+        response = self._oauth_client.post(
+            "/login/oauth/access_token",
+            data={
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+                "code": code,
+                "redirect_uri": redirect_uri,
+            },
+            headers={"Accept": "application/json"},
+        )
+        if response.status_code >= 500:
+            raise GitHubTransientError(
+                f"Token exchange: GitHub server error ({response.status_code})"
+            )
+        if response.status_code != 200:
+            raise GitHubClientError(f"Token exchange failed: {response.status_code}")
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise GitHubClientError("Token exchange returned an unexpected payload")
+        if payload.get("error"):
+            description = payload.get("error_description") or payload["error"]
+            raise GitHubClientError(f"GitHub authorization error: {description}")
+        if not payload.get("access_token"):
+            raise GitHubClientError("Token exchange response did not contain an access token")
+        return payload
+
+    def close(self) -> None:
+        self._app_client.close()
+        if self._owns_oauth_client:
+            self._oauth_client.close()
 
     @staticmethod
     def load_app_credentials(
