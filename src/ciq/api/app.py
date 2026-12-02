@@ -11,6 +11,7 @@ from fastapi import FastAPI, Response, status
 from pydantic import BaseModel
 
 from ciq import __version__
+from ciq.api.routes import auth
 from ciq.config import get_settings
 from ciq.persistence.database import database_available
 from ciq.workers.queue import queue_available
@@ -41,6 +42,8 @@ def create_app(
 
     settings = get_settings()
     app = FastAPI(title=settings.app_name, version=__version__)
+
+    app.include_router(auth.router)
 
     @app.get("/api/health", response_model=HealthResponse, tags=["ops"])
     def health() -> HealthResponse:

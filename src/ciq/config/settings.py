@@ -30,6 +30,20 @@ class Settings(BaseSettings):
 
     github_api_version: str = "2022-11-28"
 
+    # GitHub App (read-only). Real values live in .env.local / secret manager;
+    # never committed.
+    github_app_id: int | None = None
+    github_app_slug: str | None = None
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    github_private_key_path: str | None = None
+    github_webhook_secret: str = ""
+    github_callback_url: str = "http://localhost:8000/api/auth/github/callback"
+
+    # Session / encryption secrets.
+    session_secret: str = ""
+    encryption_key: str = ""  # 32-byte Fernet key, base64-encoded
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

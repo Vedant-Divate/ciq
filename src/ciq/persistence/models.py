@@ -126,6 +126,33 @@ class User(Base):
     )
 
 
+class UserToken(Base):
+    """Encrypted OAuth access/refresh token for a CIQ user's GitHub identity.
+
+    Tokens are encrypted at rest with ``CIQ_ENCRYPTION_KEY``. Installation
+    access tokens are intentionally *not* persisted here; they are minted
+    just-in-time from the App JWT (see ``ciq.integrations.github``).
+    """
+
+    __tablename__ = "user_tokens"
+
+    id: Mapped[UUIDPK]
+    user_id: Mapped[UUIDFK]
+    provider: Mapped[Str255]  # "github"
+    access_token_encrypted: Mapped[StrText]
+    refresh_token_encrypted: Mapped[OptionalStrText]
+    token_type: Mapped[Str255] = mapped_column(String(255), default="bearer")  # "bearer"
+    expires_at: Mapped[NullableUtcDateTime]
+    scopes: Mapped[OptionalStrText]
+    created_at: Mapped[UtcDateTime]
+    updated_at: Mapped[UtcDateTime]
+
+    __table_args__ = (
+        ForeignKeyConstraint(["user_id"], ["users.id"], ondelete="CASCADE"),
+        Index("ix_user_tokens_user_id", "user_id", unique=True),
+    )
+
+
 class Workspace(Base):
     """One GitHub App installation context (tenant boundary)."""
 
