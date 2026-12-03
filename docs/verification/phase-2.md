@@ -553,6 +553,36 @@ Disconnect removes the CIQ-side access only (the GitHub App stays installed);
 the uninstall webhook marks the workspace `removed`, revokes the membership
 and disables monitoring for every repository.
 
+### Live GitHub App verification (read-only, owner credentials)
+
+With the owner's real `.env` credentials and App private key, the client was
+exercised against GitHub itself. No token was printed or persisted and no
+write endpoint was called.
+
+```text
+$ uv run python <temp>/live_app_check.py   # temporary local script, not committed
+app_id_matches: True
+get_installation_ok: True
+installation_id_matches: True
+account_login_present: True
+list_repositories_ok: True
+repository_count: 1
+all_repositories_have_numeric_ids: True
+```
+
+The OAuth start endpoint was also exercised against the real configuration:
+it returned 302 to `github.com/login/oauth/authorize`, with `client_id` equal
+to the configured value, `redirect_uri` equal to
+`http://localhost:8000/api/auth/github/callback`, `scope=read:user`, a
+non-empty `state` and an `HttpOnly`/`SameSite=lax` `ciq_oauth` cookie. A wrong
+state was rejected with `INVALID_STATE` without any token exchange.
+
+The live check found a real client defect: GitHub returns the installation
+token expiry as an ISO 8601 string (`2026-12-03T05:38:23Z`), while the client
+called `int()` on it, so every installation repository listing failed with
+`ValueError`. Fixed in `43abd77` with a regression test using the real
+response shape.
+
 ### Not verified in this environment (open for the technical lead)
 
 1. **Live GitHub OAuth journey.** `CIQ_GITHUB_CLIENT_ID` and
@@ -569,10 +599,14 @@ and disables monitoring for every repository.
    in this session. The frontend API contract and the sign-in dialog wiring
    are in place; the generated screens still have to be exported and the
    frontend contract tests re-run.
-3. **Real repository installation.** The installation was exercised against a
-   mocked GitHub transport; the real installation/repositories of the
-   development installation (`187882769`) were not re-listed from GitHub in
-   this phase.
+3. **User-scoped GitHub listing and the interactive approval.** The App-side
+   installation and repository listing are now verified against GitHub
+   itself (see above). The user-scoped `GET /user/installations` call still
+   requires the browser OAuth approval, which must be done by the owner. A
+   first attempt failed with `INVALID_STATE` because the flow was started on
+   `127.0.0.1` while the registered callback is on `localhost` — the browser
+   did not send the `ciq_oauth` cookie across hosts. Start the flow at
+   `http://localhost:8000/api/auth/github/start` so both hosts match.
 
 ## Security/privacy checks
 
@@ -623,6 +657,9 @@ and disables monitoring for every repository.
   ruff hook to `v0.6.9` while the project locks ruff `0.17.6`; the two
   versions format asserts differently, so every commit failed the hook.
   Aligned in `0b9207c`.
+- **Fixed while configuring the owner environment:** the real GitHub API
+  returns `expires_at` as an ISO 8601 string, which broke the installation
+  repository listing. `43abd77` parses both numeric and ISO timestamps.
 - The in-memory session and OAuth-state stores are a deliberate Phase 2
   simplification; they must move to Redis before the first multi-replica
   deployment (Phase 9), as recorded in ADR-0008 and `docs/questions.md` Q-13.
@@ -639,5 +676,6 @@ and disables monitoring for every repository.
 - `cba55bb` `docs(decisions): record Phase 2 route prefix and session design`
 - `1ce93dd` `chore(env): document Phase 2 session and webhook settings`
 - `7db31c5` `feat(auth): add GitHub user authorization and secure sessions` (earlier in this phase)
+- `43abd77` `fix(github): accept ISO installation token expiry`
 
 Phase 3 has not been started.
