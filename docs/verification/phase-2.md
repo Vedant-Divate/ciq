@@ -1,14 +1,13 @@
 # Phase 2 verification — GitHub identity, App installation, and repository selection
 
-Date: 2026-12-02
-Status: **Backend exit criteria verified.** The GitHub identity, installation
-verification, workspace provisioning, repository selection, monitoring toggle,
-disconnect and installation lifecycle paths are implemented, tested and
-verified against a real PostgreSQL database. The **live GitHub OAuth journey**
-and the **AI Studio sign-in / install / onboarding / repository-selection
-screens** could not be exercised in this environment (no GitHub OAuth client
-credentials, no AI Studio session); both are listed as open items below and
-must be signed off by the technical lead.
+Date: 2026-12-02 (live GitHub verification: 2026-12-03)
+Status: **Backend and live GitHub journey verified.** The GitHub identity,
+installation verification, workspace provisioning, repository selection,
+monitoring toggle, disconnect and installation lifecycle paths are implemented,
+tested and verified against a real PostgreSQL database and the owner's real
+GitHub App credentials. The **AI Studio sign-in / install / onboarding /
+repository-selection screens** still require an export by the owner; that is
+the only remaining open item before technical-lead sign-off.
 
 No Phase 3 work was started: no workflow_run ingestion, no queue, no log
 pipeline, no diagnosis, no write operations against GitHub.
@@ -583,30 +582,44 @@ called `int()` on it, so every installation repository listing failed with
 `ValueError`. Fixed in `43abd77` with a regression test using the real
 response shape.
 
-### Not verified in this environment (open for the technical lead)
+### Live GitHub journey (owner-approved, 2026-12-03)
 
-1. **Live GitHub OAuth journey.** `CIQ_GITHUB_CLIENT_ID` and
-   `CIQ_GITHUB_CLIENT_SECRET` are not configured on this machine, so the
-   round trip to `github.com/login/oauth/authorize` and the real code
-   exchange could not be executed. The callback logic is covered by the
-   mocked-transport tests above; the owner must repeat the start → GitHub →
-   callback → `/api/me` journey once the OAuth client credentials are
-   available. The GitHub App itself (id `6009287`, slug `ciq-phase0-dev`,
-   installation `187882769`) was verified in the Phase 0 spike.
-2. **Screens / screen recordings.** The Phase 2 sign-in, install, onboarding
-   and repository-selection screens must come from a Google AI Studio export
-   (AGENTS.md rule 14). No screen recording or screenshot could be produced
-   in this session. The frontend API contract and the sign-in dialog wiring
-   are in place; the generated screens still have to be exported and the
-   frontend contract tests re-run.
-3. **User-scoped GitHub listing and the interactive approval.** The App-side
-   installation and repository listing are now verified against GitHub
-   itself (see above). The user-scoped `GET /user/installations` call still
-   requires the browser OAuth approval, which must be done by the owner. A
-   first attempt failed with `INVALID_STATE` because the flow was started on
-   `127.0.0.1` while the registered callback is on `localhost` — the browser
-   did not send the `ciq_oauth` cookie across hosts. Start the flow at
-   `http://localhost:8000/api/auth/github/start` so both hosts match.
+With the owner's real OAuth client credentials and a real browser approval on
+GitHub, the full journey was executed against the local backend. The browser
+could not load the local start endpoint through VS Code's port-preview, so the
+flow was started by a local script that retained the `ciq_oauth` nonce; the
+owner approved on GitHub and copied the final callback URL from the browser
+address bar. The script then replayed that exact callback with the correct
+nonce. Every call below hit the real GitHub API and the real PostgreSQL DB.
+No code, state, token or cookie value is reproduced here.
+
+```text
+oauth callback: status=302, session_cookie_set: True
+GET /api/me:             status=200, github_login_present: True
+GET /api/installations:  status=200, installation_count: 1
+POST /api/installations/999999999/connect: status=404, INSTALLATION_NOT_ACCESSIBLE
+POST /api/installations/187882769/connect: status=200, repository_count: 1
+GET  /api/workspaces/{id}/repositories:    status=200, listed_count: 1
+PATCH /api/workspaces/{id}/repositories/{id}: status=200, monitoring_enabled: True
+PATCH foreign repository id: status=404, REPOSITORY_NOT_ACCESSIBLE
+POST /api/workspaces/{id}/sync: status=200, monitoring selection preserved
+POST /api/workspaces/{id}/disconnect: status=200, disconnected: True
+GET  /api/workspaces/{id}/repositories: status=404 after disconnect
+POST /api/installations/187882769/connect: status=200, workspace restored
+```
+
+Two defects found during this live verification were fixed and re-verified:
+ISO-formatted token expiry (`43abd77`) and the default-body 404 (`c26c146`).
+A nonce mismatch used to burn the single-use state and force a new flow; that
+was fixed in `30abbfc`, which is what allowed the callback replay above.
+
+### Still open for the technical lead
+
+- **Screens / screen recordings.** The Phase 2 sign-in, install, onboarding
+  and repository-selection screens must come from a Google AI Studio export
+  (AGENTS.md rule 14). `docs/ai-studio/phase-2-prompt.md` carries the contract
+  verbatim and `docs/verification/frontend-sync.md` records the export steps;
+  the owner still has to run the export and confirm the screens in AI Studio.
 
 ## Security/privacy checks
 
