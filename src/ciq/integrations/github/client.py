@@ -18,6 +18,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -56,6 +57,35 @@ class GitHubAppCredentials:
     app_id: int
     private_key_pem: bytes
     webhook_secret: str | None = None
+
+
+def _parse_expires_at(value: Any) -> int:
+    """Return an epoch-seconds expiry from GitHub's numeric or ISO timestamp.
+
+    The installation-token endpoint returns an ISO 8601 string in production
+    (for example ``2026-12-03T05:38:23Z``); older fixtures used an integer.
+    An unparseable value is reported as ``0`` rather than failing the request,
+    because the expiry is informational and the token is used immediately.
+    """
+
+    if value is None or value == "" or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                return int(parsed.timestamp())
+            except ValueError:
+                return 0
+    return 0
 
 
 def _raise_for_status(response: httpx.Response, context: str) -> None:
@@ -150,7 +180,7 @@ class GitHubAppClient:
         token = data.get("token")
         if not token:
             raise GitHubClientError("Mint installation token: response contained no token")
-        expires_at = int(data.get("expires_at") or 0)
+        expires_at = _parse_expires_at(data.get("expires_at"))
         return token, expires_at
 
     def get_installation(self, installation_id: int) -> dict[str, Any]:

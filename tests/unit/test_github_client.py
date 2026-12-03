@@ -117,6 +117,32 @@ def test_installation_token_is_minted_and_repositories_are_paginated(
     )
 
 
+def test_installation_token_accepts_github_iso_expiry(github_client_factory) -> None:
+    """GitHub returns expires_at as an ISO 8601 string, not an epoch integer."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/access_tokens"):
+            return httpx.Response(
+                201,
+                json={
+                    "token": "ghs_fake_installation_token",
+                    "expires_at": "2026-12-03T05:38:23Z",
+                },
+            )
+        if request.url.path == "/installation/repositories":
+            return httpx.Response(200, json={"repositories": [REPOSITORY_PAYLOAD]})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    client = github_client_factory(handler)
+
+    token, expires_at = client.app_client.get_installation_token(187882769)
+    repositories = client.app_client.get_installation_repositories(187882769)
+
+    assert token == "ghs_fake_installation_token"
+    assert expires_at > 0
+    assert [repo["id"] for repo in repositories] == [REPOSITORY_PAYLOAD["id"]]
+
+
 def test_user_installations_are_paginated(github_client_factory) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.params.get("page") == "2":
