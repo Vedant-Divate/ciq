@@ -76,6 +76,19 @@ class OAuthStateStore:
         )
         return state
 
+    def get(self, state: str) -> OAuthState | None:
+        """Return a live state without consuming it.
+
+        Used to check the browser nonce before the single-use token is
+        burned, so a callback that arrives without the right cookie can be
+        retried with the correct browser rather than forcing a new flow.
+        """
+
+        data = self._states.get(state)
+        if data is None or data.used or data.is_expired(self._ttl):
+            return None
+        return data
+
     def consume(self, state: str) -> OAuthState | None:
         """Consume a state token (single-use). Returns None if invalid/used."""
         data = self._states.get(state)

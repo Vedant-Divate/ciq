@@ -147,15 +147,18 @@ class AuthService:
         if not state:
             raise AuthError("Missing state parameter", 400, "INVALID_STATE")
 
-        oauth_state = self._oauth_state_store.consume(state)
+        oauth_state = self._oauth_state_store.get(state)
         if oauth_state is None:
             raise AuthError("Invalid or expired state parameter", 400, "INVALID_STATE")
         if not oauth_state.matches_browser_nonce(browser_nonce):
+            # The state stays usable: the browser may retry with its cookie.
             raise AuthError(
                 "Authorization state was not started in this browser",
                 400,
                 "INVALID_STATE",
             )
+        if self._oauth_state_store.consume(state) is None:  # pragma: no cover - race
+            raise AuthError("Invalid or expired state parameter", 400, "INVALID_STATE")
 
         try:
             token_data = self._github_client.exchange_code(

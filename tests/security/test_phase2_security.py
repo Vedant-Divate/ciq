@@ -144,6 +144,23 @@ def test_state_cannot_be_replayed(api: TestClient) -> None:
     assert second.json()["error"]["code"] == "INVALID_STATE"
 
 
+def test_nonce_mismatch_does_not_burn_the_state(api: TestClient) -> None:
+    """A callback without the browser cookie must not consume the state."""
+
+    state, nonce = _start_authorization(api)
+
+    wrong = _callback(api, state, "attacker-nonce")
+    assert wrong.status_code == 400
+    assert wrong.json()["error"]["code"] == "INVALID_STATE"
+
+    retry = _callback(api, state, nonce)
+    assert retry.status_code == 302
+
+    replay = _callback(api, state, nonce)
+    assert replay.status_code == 400
+    assert replay.json()["error"]["code"] == "INVALID_STATE"
+
+
 def test_state_from_another_browser_is_rejected(api: TestClient) -> None:
     """The callback must present the nonce cookie issued at start."""
 
