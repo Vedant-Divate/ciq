@@ -19,10 +19,11 @@ from __future__ import annotations
 import secrets
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
 class ErrorBody(BaseModel):
@@ -96,8 +97,11 @@ def register_error_handlers(app: FastAPI) -> None:
             headers={"X-Request-ID": request_id(request)},
         )
 
-    @app.exception_handler(HTTPException)
-    async def _handle_http_error(request: Request, exc: HTTPException) -> JSONResponse:
+    # FastAPI's HTTPException is a subclass of Starlette's. Registering the
+    # base class also catches the 404 raised for an unmatched route, which
+    # otherwise falls back to FastAPI's default {"detail": "Not Found"}.
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         detail = exc.detail if isinstance(exc.detail, str) else "Request failed"
         code = "NOT_FOUND" if exc.status_code == 404 else "REQUEST_FAILED"
         if exc.status_code == 401:

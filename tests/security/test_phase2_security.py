@@ -202,6 +202,15 @@ def test_session_cookie_cannot_be_forged(api: TestClient) -> None:
     assert response.json()["error"]["code"] == "UNAUTHENTICATED"
 
 
+def test_unknown_route_uses_the_error_envelope(api: TestClient) -> None:
+    response = api.get("/api/does-not-exist")
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["error"]["code"] == "NOT_FOUND"
+    assert "request_id" in body["error"]
+
+
 def test_me_requires_a_session(api: TestClient) -> None:
     response = api.get("/api/me")
 
