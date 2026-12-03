@@ -58,21 +58,37 @@ Three different credentials exist and must not be confused:
   (`/...`, not `//host` and not absolute URLs), so the callback cannot be
   used as an open redirect.
 
-### Token storage and key rotation
+### Token storage, expiry and key rotation
 
-- OAuth access/refresh tokens are encrypted with Fernet. The key comes from
-  `CIQ_ENCRYPTION_KEY`; a valid Fernet key is used as-is, any other value is
-  stretched to a 32-byte key with HKDF-SHA256.
-- Ciphertext is stored with an explicit key version prefix (`v1:<token>`),
-  and the same version is persisted in `user_tokens.key_version`. A rotation
-  job can therefore find every row written with an outdated key.
-- Rotation procedure: set a new `CIQ_ENCRYPTION_KEY`, bump
-  `CURRENT_KEY_VERSION` in `ciq.auth.encryption`, then re-encrypt every row
-  whose `key_version` differs from the current version. Until that job runs,
-  old rows still decrypt because the prefix selects the expected key
-  generation.
-- Plaintext tokens never appear in an API response, a log line, an error
-  message or the database.
+- OAuth access/refresh tokens are encrypted with Fernet. A valid Fernet key
+  is used as-is; any other configured value is stretched to 32 bytes with
+  HKDF-SHA256.
+- Ciphertext is stored as `<version>:<token>` and the same version is
+  persisted in `user_tokens.key_version`. `EncryptionKeyRing` maps each
+  version to the key that produced it. `CIQ_ENCRYPTION_KEY_VERSION` (default
+  `v1`) selects the version used for new writes; `CIQ_ENCRYPTION_PREVIOUS_KEY`
+  plus `CIQ_ENCRYPTION_PREVIOUS_KEY_VERSION` keep the old key available for
+  decryption during migration. Unknown versions and invalid ciphertext are
+  rejected. Unprefixed legacy ciphertext is reported as `v0` and must be
+  re-encrypted.
+- Expiring user access tokens are refreshed before a 5-minute safety window.
+  The `user_tokens` row is locked with `FOR UPDATE` for the decision: a
+  concurrent request waits, re-reads the rotated row and reuses the current
+  token rather than replaying GitHub's one-time refresh token.
+  `refresh_token_expires_at` records the six-month refresh-token lifetime.
+  Missing, expired, revoked or invalid refresh material returns
+  `NEEDS_REAUTH`; transient GitHub errors return `GITHUB_UNAVAILABLE` and
+  leave the stored row unchanged.
+- Rotation procedure: (1) configure the new key as `CIQ_ENCRYPTION_KEY` with a
+  new `CIQ_ENCRYPTION_KEY_VERSION` (for example `v2`); (2) keep the old key in
+  `CIQ_ENCRYPTION_PREVIOUS_KEY` under `CIQ_ENCRYPTION_PREVIOUS_KEY_VERSION=v1`;
+  (3) re-encrypt every row whose `key_version` differs from the current one
+  using the keyring's `encrypt`; (4) verify every row decrypts with the new
+  key; (5) only then retire the previous key. Never remove the only key
+  before the rows have been migrated.
+- No API response, log line, error message or database row contains a
+  plaintext token. GitHub refresh parameters are sent in the POST body, not
+  the URL, because HTTP client loggers record the full query string.
 
 ### Installation tokens
 
@@ -93,7 +109,9 @@ Three different credentials exist and must not be confused:
 
 ## Verification
 
-`tests/unit/test_session.py`, `tests/unit/test_oauth_state.py` and
+`tests/unit/test_session.py`, `tests/unit/test_oauth_state.py`,
+`tests/unit/test_token_refresh.py`, `tests/unit/test_encryption.py` and
 `tests/security/test_phase2_security.py` cover session expiry, logout
 invalidation, cookie forgery, state replay, cross-browser state reuse,
-open-redirect rejection and the absence of tokens in API responses.
+open-redirect rejection, token refresh/rotation, version-aware decryption and
+the absence of tokens in API responses and logs.

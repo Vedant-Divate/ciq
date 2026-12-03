@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # Session / encryption secrets.
     session_secret: str = ""
     encryption_key: str = ""  # 32-byte Fernet key, base64-encoded
+    encryption_key_version: str = "v1"  # version written to new ciphertext
+    encryption_previous_key: str = ""  # retained while migrating old rows
+    encryption_previous_key_version: str = "v1"
 
     # Session lifetimes.
     session_ttl_seconds: int = 86_400
