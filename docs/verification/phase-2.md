@@ -1,13 +1,16 @@
 # Phase 2 verification — GitHub identity, App installation, and repository selection
 
-Date: 2026-12-02 (live GitHub verification and frontend sync: 2026-12-03)
-Status: **All Phase 2 exit criteria verified.** The GitHub identity,
-installation verification, workspace provisioning, repository selection,
-monitoring toggle, disconnect and installation lifecycle paths are implemented
-and verified against a real PostgreSQL database and the owner's real GitHub
-App credentials. The sign-in, install, onboarding and repository-selection
-screens were generated in Google AI Studio and synced into `frontend/`
-(`docs/verification/frontend-sync.md`). Awaiting technical-lead sign-off.
+Date: 2026-12-02 (live GitHub verification, frontend sync and security
+correction: 2026-12-03)
+Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
+The GitHub identity, installation verification, workspace provisioning,
+repository selection, monitoring toggle, disconnect and installation lifecycle
+paths are verified against a real PostgreSQL database and the owner's real
+GitHub App credentials. The sign-in, install, onboarding and repository
+selection screens were generated in Google AI Studio and synced into
+`frontend/` (`docs/verification/frontend-sync.md`). The four review findings
+(admin authority, token refresh, permission validation and key rotation) are
+corrected. No approval is claimed by the coding agent.
 
 No Phase 3 work was started: no workflow_run ingestion, no queue, no log
 pipeline, no diagnosis, no write operations against GitHub.
@@ -118,14 +121,18 @@ workflow, creates a branch or pull request; never executes repository code
 or shell commands; installation access tokens are minted per request and
 never stored.
 
-### 7. Frontend (`frontend/src/lib/api/phase2*.ts`)
+### 7. Frontend (Google AI Studio export)
 
-Typed client for `/api/me`, `/api/permissions`, the workspace repositories and
-the monitoring toggle, plus a "Continue to GitHub" entry point that points at
-the backend authorization endpoint. The browser never receives a GitHub
-token. The full sign-in / install / onboarding / repository-selection screens
-still have to be produced by a Google AI Studio export (AGENTS.md rule 14) and
-were **not** hand-written by the agent.
+The typed client exposes `/api/me`, `/api/permissions`, the workspace
+repositories and the monitoring toggle; the browser never receives a GitHub
+token. The sign-in, install, onboarding and repository-selection screens were
+generated in Google AI Studio from `docs/ai-studio/phase-2-prompt.md` and the
+ZIP was installed into `frontend/` only. The agent removed `bun.lock` and the
+generated server-side dependencies, restored the reviewed pnpm config, and
+verified every generated API path against `docs/contracts/openapi-v1.json`.
+The screens were **not** hand-written by the agent, and the agent did not
+independently view a running UI; the owner confirmed the AI Studio preview.
+Full details are in `docs/verification/frontend-sync.md`.
 
 ## Commands run and actual output
 
@@ -135,13 +142,14 @@ were **not** hand-written by the agent.
 uv run ruff check .
 All checks passed!
 uv run ruff format --check .
-77 files already formatted
+86 files already formatted
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-........................................................................ [ 61%]
-..............................................                           [100%]
-118 passed, 7 warnings in 16.92s
+........................................................................ [ 45%]
+........................................................................ [ 90%]
+...............                                                          [100%]
+159 passed, 7 warnings in 6.21s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -152,26 +160,41 @@ $ oxlint src
 pnpm -C frontend test -- --run
 $ vitest run "--" "--run"
 
- Test Files  3 passed (3)
-      Tests  13 passed (13)
+ Test Files  4 passed (4)
+      Tests  15 passed (15)
 pnpm -C frontend build
 $ vite build
-✓ 1677 modules transformed.
-✓ built in 1.34s
+✓ 1685 modules transformed.
+✓ built in 332ms
 ```
+
+These are the counts from the final run after all four security corrections:
+159 backend tests and 15 frontend tests across 4 frontend test files. Earlier
+numbers in this document (118/13/3) describe intermediate states and are
+superseded by this output.
 
 The seven warnings are the known ones: the tracked `StarletteDeprecationWarning`
 (Q-09) and the `SAWarning: transaction already deassociated` notices emitted by
 the Phase 1 foreign-key tests. `make verify` was run against the staged state
 of every commit in this phase, not only against the final tree.
 
-### Phase 2 focused test run
+### Phase 2 focused test run (final, after the security corrections)
 
 ```text
 $ uv run pytest tests/unit/test_session.py tests/unit/test_oauth_state.py \
-    tests/unit/test_github_client.py tests/integration/test_workspace_service.py \
-    tests/security/test_phase2_security.py -v
-...
+    tests/unit/test_github_client.py tests/unit/test_token_refresh.py \
+    tests/unit/test_encryption.py tests/integration/test_workspace_service.py \
+    tests/security/test_phase2_security.py \
+    tests/security/test_installation_authorization.py -q
+87 passed, 1 warning in 7.78s
+```
+
+The focused suite now includes token refresh, encryption/key rotation,
+installation admin and permission validation. Representative test names from
+the earlier Phase 2 suite are retained below for traceability; they all still
+pass as part of the 87-test run.
+
+```text
 tests/unit/test_session.py::test_session_is_opaque_and_resolvable PASSED
 tests/unit/test_session.py::test_tampered_cookie_is_rejected_before_lookup PASSED
 tests/unit/test_session.py::test_cookie_signed_with_another_secret_is_rejected PASSED
@@ -219,27 +242,37 @@ tests/security/test_phase2_security.py::test_webhook_ignores_unsupported_events 
 tests/security/test_phase2_security.py::test_api_responses_never_expose_the_user_access_token PASSED
 tests/security/test_phase2_security.py::test_oauth_state_store_is_single_use_across_the_application PASSED
 
-======================== 46 passed, 1 warning in 8.58s ========================
+======================== 87 passed, 1 warning in 7.78s ========================
 ```
 
 ### Migrations
 
 ```text
 $ uv run alembic heads
-c4d8e2f1a7b3 (head)
+d7f4a1b2c3e4 (head)
 
 $ uv run alembic current
-99fca62b94da
-
-$ uv run alembic upgrade head
-
-$ uv run alembic current
-c4d8e2f1a7b3 (head)
+d7f4a1b2c3e4 (head)
 ```
 
-`c4d8e2f1a7b3` adds `user_tokens.key_version` (NOT NULL, server default `v1`)
-on top of the Phase 2 `user_tokens` table (`99fca62b94da`). No Phase 1
-migration was modified; the Phase 1 head `02636bf480f9` is untouched.
+`c4d8e2f1a7b3` adds `user_tokens.key_version` (NOT NULL, server default `v1`).
+`d7f4a1b2c3e4` adds nullable `user_tokens.refresh_token_expires_at` for the six
+month refresh-token lifetime. Both are forward migrations on top of the Phase
+2 `user_tokens` table (`99fca62b94da`); no earlier migration was modified and
+the Phase 1 head `02636bf480f9` is untouched.
+
+```text
+$ CIQ_DATABASE_URL=.../ciq_phase2_fix_mig uv run alembic upgrade head
+$ CIQ_DATABASE_URL=.../ciq_phase2_fix_mig uv run alembic downgrade -1
+$ CIQ_DATABASE_URL=.../ciq_phase2_fix_mig uv run alembic upgrade head
+has_refresh_token_expires_at: True
+has_key_version: True
+existing_token_rows_preserved: True
+disposable_db_dropped
+```
+
+The disposable database was dropped after the smoke test; the development
+volume was not deleted.
 
 ### Contract
 
@@ -251,11 +284,12 @@ $ uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 ```
 
-The contract now contains the 16 documented paths:
+The contract now contains the 18 documented paths:
 
 ```text
 /api/auth/github/callback   /api/auth/github/start   /api/auth/logout
-/api/health   /api/installations   /api/installations/{installation_id}/connect
+/api/health   /api/installations   /api/installations/setup/start
+/api/installations/setup/callback   /api/installations/{installation_id}/connect
 /api/me   /api/permissions   /api/ready   /api/webhooks/github
 /api/workspaces   /api/workspaces/{workspace_id}
 /api/workspaces/{workspace_id}/disconnect
@@ -270,7 +304,10 @@ The contract now contains the 16 documented paths:
 |------|-------|--------|
 | `tests/unit/test_session.py` | unit | Opaque session ids, signed cookie, forged cookie, wrong secret, expiry, logout invalidation, rotation |
 | `tests/unit/test_oauth_state.py` | unit | Single-use state, expiry, unknown state, nonce binding, open-redirect rejection |
-| `tests/unit/test_github_client.py` | unit | OAuth exchange, GitHub error payload, 5xx as transient, installation-token minting, pagination, error mapping |
+| `tests/unit/test_github_client.py` | unit | OAuth exchange, token refresh, GitHub error payload, 5xx as transient, installation-token minting, pagination, error mapping |
+| `tests/unit/test_token_refresh.py` | unit/PostgreSQL | Expiry-window refresh, token rotation, expiry metadata, no unnecessary refresh, expired/revoked/invalid refresh, transient 5xx preserves storage, no token values in logs |
+| `tests/unit/test_encryption.py` | unit | Version-aware encrypt/decrypt, historical keys, unknown version rejection, invalid ciphertext, multi-row re-encryption, no key material in logs |
+| `tests/security/test_installation_authorization.py` | security/PostgreSQL | Setup admin proof, spoofed id, foreign App, read-level user, replay/expiry/cross-browser/duplicate state, owner preservation, all four permissions |
 | `tests/integration/test_workspace_service.py` | PostgreSQL | Installation verification, spoofed/foreign installation rejection, idempotent connect, sync keeps the monitoring selection, failed sync keeps rows, monitoring scoping, disconnect, uninstall lifecycle |
 | `tests/security/test_phase2_security.py` | API | Missing/unknown/replayed state, cross-browser state, missing nonce cookie, session fixation, missing membership, cross-workspace tampering, webhook signature, unsupported events, no token in any response |
 | `tests/conftest.py` | fixture | Ephemeral RSA key for fake App JWTs, `httpx.MockTransport` GitHub client factory, savepoint-isolated PostgreSQL session factory (Phase 1 pattern, reused) |
@@ -613,6 +650,38 @@ ISO-formatted token expiry (`43abd77`) and the default-body 404 (`c26c146`).
 A nonce mismatch used to burn the single-use state and force a new flow; that
 was fixed in `30abbfc`, which is what allowed the callback replay above.
 
+**Scope of this evidence:** the recorded journey predates the administrator
+authority correction. Under the corrected implementation the same plain
+`connect` call returns `member`, not `admin`; `admin` requires the setup flow.
+The live setup callback was **not** executed against GitHub — that flow is
+covered by the mocked transport and PostgreSQL tests in
+`tests/security/test_installation_authorization.py`.
+
+### Real installation permission map (App API, 2026-12-03)
+
+```text
+$ GET /app/installations/187882769 (App JWT)
+installation_id: 187882769
+app_id: 6009287
+repository_selection: selected
+permissions: {actions: read, contents: read, metadata: read, pull_requests: read}
+```
+
+All four ADR-0004 read permissions are present on the real installation. The
+earlier mocked example in this document that showed only three was from a
+test fixture, not the live installation, and validation now rejects such a
+payload with `PERMISSIONS_INSUFFICIENT`.
+
+### Security corrections after independent review
+
+| Finding | Correction | Evidence |
+| --- | --- | --- |
+| Member could become admin from a listing | Setup state + account/repository admin proof; plain connect grants member | `ADR-0009`, 17 tests in `tests/security/test_installation_authorization.py` |
+| Expiring token never refreshed | 5-minute window, `FOR UPDATE` row lock, rotated refresh token, forward migration | 10 tests in `tests/unit/test_token_refresh.py` |
+| Permissions not validated | Canonical manifest, App-side validation before activation, `PERMISSIONS_INSUFFICIENT` | Same 17-test suite; live permission map above |
+| ADR claimed old ciphertext decryptable | Version-aware keyring with previous key, safe rotation procedure | 11 tests in `tests/unit/test_encryption.py`, updated ADR-0008 |
+
+
 ### Phase 2 frontend screens (AI Studio export, 2026-12-03)
 
 The sign-in, install, onboarding and repository-selection screens were
@@ -628,7 +697,7 @@ pnpm -C frontend typecheck: passed
 pnpm -C frontend lint:      passed
 pnpm -C frontend test -- --run: 4 files, 15 tests passed
 pnpm -C frontend build:     1685 modules transformed, build passed
-mingw32-make verify:        exit 0, 121 backend + 15 frontend tests
+mingw32-make verify:        exit 0, 159 backend + 15 frontend tests
 ```
 
 Full export details are in `docs/verification/frontend-sync.md`. No
@@ -637,7 +706,9 @@ preview was confirmed by the owner before export.
 
 ### Remaining action
 
-Technical-lead sign-off on this gate. No Phase 3 work has been started.
+Independent technical-lead review and explicit approval of this gate. The
+coding agent does not approve its own implementation. No Phase 3 work has been
+started.
 
 ## Security/privacy checks
 
@@ -675,11 +746,14 @@ Technical-lead sign-off on this gate. No Phase 3 work has been started.
   prefix in `PROJECT.md` §7.7. The deviation is recorded before the code was
   committed.
 - [ADR-0008](../decisions/ADR-0008-session-and-token-storage.md): session
-  cookie signing, browser-bound OAuth state, encrypted and versioned token
-  storage, and the key rotation procedure.
-- `docs/questions.md` Q-12 … Q-16 record the provisional decisions (route
-  prefix, in-memory session/state stores, the MVP role set, the missing OAuth
-  credentials and the pending AI Studio export).
+  cookie signing, browser-bound OAuth state, version-aware encrypted token
+  storage, refresh/rotation and the key rotation procedure.
+- [ADR-0009](../decisions/ADR-0009-installation-admin-and-permissions.md):
+  setup-based administrator authority and the canonical four-permission
+  manifest, including the undocumented setup-callback limitation.
+- `docs/questions.md` Q-12 … Q-17 record the route prefix, in-memory
+  session/state stores, the corrected MVP role rule, the resolved live journey
+  and AI Studio export, and the setup-callback limitation.
 - **Fixed while verifying this phase:** the previous Phase 2 auth commit
   (`7db31c5`) added `/api/auth` routes without regenerating
   `docs/contracts/openapi-v1.json`, so `make verify` failed the contract
@@ -708,5 +782,13 @@ Technical-lead sign-off on this gate. No Phase 3 work has been started.
 - `1ce93dd` `chore(env): document Phase 2 session and webhook settings`
 - `7db31c5` `feat(auth): add GitHub user authorization and secure sessions` (earlier in this phase)
 - `43abd77` `fix(github): accept ISO installation token expiry`
+- `c26c146` `fix(api): use error envelope for unmatched routes`
+- `30abbfc` `fix(auth): keep OAuth state usable after a nonce mismatch`
+- `513cd9d` `docs(verification): confirm the live GitHub journey`
+- `77c2161` `feat(frontend): sync Phase 2 screens from AI Studio export`
+- `a5c886d` `security(github): verify permissions and setup admin authority`
+- `dd6a6ec` `security(auth): add version-aware encryption keyring`
+- `156358b` `feat(auth): refresh expiring GitHub user tokens`
+- `0380c94` `docs(decisions): record installation admin and permission rules`
 
 Phase 3 has not been started.

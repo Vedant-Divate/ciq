@@ -51,5 +51,6 @@ only. No backend or repository-root file was replaced.
 - `pnpm -C frontend lint`: passed (`oxlint src`)
 - `pnpm -C frontend test -- --run`: passed — 4 files, 15 tests
 - `pnpm -C frontend build`: passed — 1685 modules, `dist/` generated
-- `mingw32-make verify`: exit 0 — 121 backend tests, 15 frontend tests,
-  OpenAPI contract match, Docker Compose config valid
+- `mingw32-make verify`: exit 0 — 159 backend tests, 15 frontend tests after
+  the Phase 2 security corrections, OpenAPI contract match, Docker Compose
+  config valid
