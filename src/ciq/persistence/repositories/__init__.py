@@ -86,6 +86,45 @@ class UserTokenRepository:
         )
         return self._session.execute(stmt).scalar_one_or_none()
 
+    def get_for_update(self, *, user_id: UUID, provider: str = "github") -> UserToken | None:
+        """Lock the token row so concurrent refreshes cannot reuse a token."""
+
+        stmt = (
+            select(UserToken)
+            .where(
+                UserToken.user_id == user_id,
+                UserToken.provider == provider,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def update_tokens(
+        self,
+        token: UserToken,
+        *,
+        access_token_encrypted: str,
+        refresh_token_encrypted: str,
+        expires_at,
+        refresh_token_expires_at=None,
+        scopes: str | None = None,
+        key_version: str,
+    ) -> UserToken:
+        """Persist a rotated token pair on an already locked row."""
+
+        from ciq.domain.types import now_utc
+
+        token.access_token_encrypted = access_token_encrypted
+        token.refresh_token_encrypted = refresh_token_encrypted
+        token.expires_at = expires_at
+        token.refresh_token_expires_at = refresh_token_expires_at
+        token.scopes = scopes
+        token.key_version = key_version
+        token.updated_at = now_utc()
+        self._session.add(token)
+        self._session.flush()
+        return token
+
     def upsert(
         self,
         *,
@@ -94,6 +133,7 @@ class UserTokenRepository:
         access_token_encrypted: str,
         refresh_token_encrypted: str | None,
         expires_at=None,
+        refresh_token_expires_at=None,
         scopes: str | None = None,
         key_version: str = "v1",
     ) -> UserToken:
@@ -108,6 +148,7 @@ class UserTokenRepository:
                 access_token_encrypted=access_token_encrypted,
                 refresh_token_encrypted=refresh_token_encrypted,
                 expires_at=expires_at,
+                refresh_token_expires_at=refresh_token_expires_at,
                 scopes=scopes,
                 key_version=key_version,
             )
@@ -115,6 +156,7 @@ class UserTokenRepository:
             token.access_token_encrypted = access_token_encrypted
             token.refresh_token_encrypted = refresh_token_encrypted
             token.expires_at = expires_at
+            token.refresh_token_expires_at = refresh_token_expires_at
             token.scopes = scopes
             token.key_version = key_version
             token.updated_at = now

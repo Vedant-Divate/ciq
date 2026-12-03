@@ -21,22 +21,35 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from ciq.auth.authorization import OAuthStateStore, get_oauth_state_store
-from ciq.auth.encryption import CURRENT_KEY_VERSION, decrypt, encrypt
+from ciq.auth.encryption import current_key_version, decrypt, encrypt
 from ciq.auth.session import SessionData, SessionStore, get_session_store
 from ciq.config import get_settings
-from ciq.integrations.github.client import GitHubClient, GitHubClientError
+from ciq.integrations.github.client import (
+    GitHubClient,
+    GitHubClientError,
+    GitHubTransientError,
+)
 from ciq.persistence.uow import unit_of_work
 
 GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+#: Refresh this many seconds before the access token actually expires.
+TOKEN_REFRESH_SAFETY_WINDOW_SECONDS = 300
 
 
 class AuthError(Exception):
     """Raised when GitHub authorization fails."""
 
-    def __init__(self, message: str, status_code: int = 400, code: str = "AUTH_FAILED") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        code: str = "AUTH_FAILED",
+        details: dict | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.details = details or {}
 
 
 @dataclass(frozen=True)
@@ -76,6 +89,17 @@ def safe_redirect_path(candidate: str | None) -> str | None:
     if "\\" in candidate or "\n" in candidate or "\r" in candidate:
         return None
     return candidate
+
+
+def _expires_at_from_seconds(seconds: object) -> datetime | None:
+    """Return a UTC expiry from GitHub's ``expires_in`` value, if present."""
+
+    if seconds is None:
+        return None
+    try:
+        return datetime.now(UTC) + timedelta(seconds=int(seconds))
+    except (TypeError, ValueError):
+        return None
 
 
 class AuthService:
@@ -184,9 +208,10 @@ class AuthService:
         github_login = github_user["login"]
         github_avatar = github_user.get("avatar_url")
 
-        expires_at: datetime | None = None
-        if expires_in is not None:
-            expires_at = datetime.now(UTC) + timedelta(seconds=int(expires_in))
+        expires_at = _expires_at_from_seconds(expires_in)
+        refresh_token_expires_at = _expires_at_from_seconds(
+            token_data.get("refresh_token_expires_in")
+        )
 
         encrypted_access = encrypt(access_token)
         encrypted_refresh = encrypt(refresh_token) if refresh_token else None
@@ -210,8 +235,9 @@ class AuthService:
                 access_token_encrypted=encrypted_access,
                 refresh_token_encrypted=encrypted_refresh,
                 expires_at=expires_at,
+                refresh_token_expires_at=refresh_token_expires_at,
                 scopes=token_data.get("scope") or "read:user",
-                key_version=CURRENT_KEY_VERSION,
+                key_version=current_key_version(),
             )
             user_id = str(user.id)
 
@@ -253,29 +279,106 @@ class AuthService:
         if session_id:
             self._session_store.delete(session_id)
 
-    def load_user_access_token(self, user_id: str) -> str | None:
-        """Return the decrypted GitHub user access token for a CIQ user.
+    def load_user_access_token(self, user_id: str) -> str:
+        """Return a currently valid GitHub user access token.
 
-        The plaintext token is used for one request and is never returned to
-        the browser, written to a log or persisted.
+        A token inside the safety window is refreshed first. Refresh tokens
+        are rotated by GitHub, so the token row is locked for the whole
+        decision: a concurrent request waits, re-reads the rotated row and
+        reuses the current token instead of replaying a consumed refresh
+        token. Plaintext tokens are returned only to server-side callers.
         """
 
         from uuid import UUID
 
         try:
             user_uuid = UUID(user_id)
-        except ValueError:
-            return None
+        except ValueError as exc:
+            raise AuthError("Invalid user identifier", 401, "NEEDS_REAUTH") from exc
 
+        now = datetime.now(UTC)
         with unit_of_work() as uow:
-            token = uow.user_tokens.get_by_user(user_id=user_uuid, provider="github")
+            token = uow.user_tokens.get_for_update(user_id=user_uuid, provider="github")
             if token is None:
-                return None
-            encrypted = token.access_token_encrypted
-        try:
-            return decrypt(encrypted)
-        except ValueError:
-            return None
+                raise AuthError(
+                    "GitHub authorization expired; sign in again",
+                    401,
+                    "NEEDS_REAUTH",
+                )
+
+            expires_at = token.expires_at
+            if expires_at is None:
+                # Legacy non-expiring token: no expiry metadata to refresh on.
+                try:
+                    return decrypt(token.access_token_encrypted)
+                except ValueError as exc:
+                    raise AuthError(
+                        "Stored GitHub token is invalid; sign in again",
+                        401,
+                        "NEEDS_REAUTH",
+                    ) from exc
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if expires_at > now + timedelta(seconds=TOKEN_REFRESH_SAFETY_WINDOW_SECONDS):
+                try:
+                    return decrypt(token.access_token_encrypted)
+                except ValueError as exc:
+                    raise AuthError(
+                        "Stored GitHub token is invalid; sign in again",
+                        401,
+                        "NEEDS_REAUTH",
+                    ) from exc
+
+            encrypted_refresh = token.refresh_token_encrypted
+            refresh_expires_at = token.refresh_token_expires_at
+            if refresh_expires_at is not None and refresh_expires_at.tzinfo is None:
+                refresh_expires_at = refresh_expires_at.replace(tzinfo=UTC)
+            if not encrypted_refresh or (
+                refresh_expires_at is not None and refresh_expires_at <= now
+            ):
+                raise AuthError(
+                    "GitHub authorization expired; sign in again",
+                    401,
+                    "NEEDS_REAUTH",
+                )
+            try:
+                refresh_token = decrypt(encrypted_refresh)
+            except ValueError as exc:
+                raise AuthError(
+                    "Stored refresh token is invalid; sign in again",
+                    401,
+                    "NEEDS_REAUTH",
+                ) from exc
+
+            try:
+                payload = self._github_client.refresh_user_token(refresh_token)
+            except GitHubTransientError as exc:
+                raise AuthError(
+                    "GitHub is temporarily unavailable; try again shortly",
+                    503,
+                    "GITHUB_UNAVAILABLE",
+                ) from exc
+            except GitHubClientError as exc:
+                raise AuthError(
+                    "GitHub authorization expired; sign in again",
+                    401,
+                    "NEEDS_REAUTH",
+                ) from exc
+
+            uow.user_tokens.update_tokens(
+                token,
+                access_token_encrypted=encrypt(payload["access_token"]),
+                refresh_token_encrypted=encrypt(payload["refresh_token"]),
+                expires_at=_expires_at_from_seconds(payload.get("expires_in")),
+                refresh_token_expires_at=(
+                    _expires_at_from_seconds(payload.get("refresh_token_expires_in"))
+                    or refresh_expires_at
+                ),
+                scopes=payload.get("scope") or token.scopes,
+                key_version=current_key_version(),
+            )
+            # Returned to the server caller only; never logged or persisted.
+            return str(payload["access_token"])
 
 
 def _random_token() -> str:

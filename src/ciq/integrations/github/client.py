@@ -350,6 +350,53 @@ class GitHubClient:
             raise GitHubClientError("Token exchange response did not contain an access token")
         return payload
 
+    def refresh_user_token(self, refresh_token: str) -> dict[str, Any]:
+        """Refresh an expiring user access token.
+
+        GitHub documents these as query parameters on the POST to the OAuth
+        token endpoint. A successful response rotates both tokens: the old
+        refresh token and old access token stop working immediately. No token
+        value is included in an error message or a log line.
+        """
+
+        # GitHub documents these parameter names for the token endpoint. They
+        # are sent as a form body, not a query string, because HTTP client
+        # loggers record the full URL: a query would leak the refresh token
+        # and client secret into logs.
+        response = self._oauth_client.post(
+            "/login/oauth/access_token",
+            data={
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+            headers={"Accept": "application/json"},
+        )
+        if response.status_code >= 500:
+            raise GitHubTransientError(
+                f"Token refresh: GitHub server error ({response.status_code})"
+            )
+        if response.status_code != 200:
+            raise GitHubClientError(f"Token refresh failed: {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GitHubClientError("Token refresh returned a non-JSON payload") from exc
+        if not isinstance(payload, dict):
+            raise GitHubClientError("Token refresh returned an unexpected payload")
+        if payload.get("error"):
+            raise GitHubClientError(f"GitHub token refresh rejected: {payload['error']}")
+        if not payload.get("access_token") or not payload.get("refresh_token"):
+            raise GitHubClientError("Token refresh did not rotate both tokens")
+        for field in ("expires_in", "refresh_token_expires_in"):
+            if field in payload and payload[field] is not None:
+                try:
+                    int(payload[field])
+                except (TypeError, ValueError) as exc:
+                    raise GitHubClientError(f"Token refresh has invalid {field}") from exc
+        return payload
+
     def close(self) -> None:
         self._app_client.close()
         if self._owns_oauth_client:

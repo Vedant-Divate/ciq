@@ -143,6 +143,7 @@ class UserToken(Base):
     refresh_token_encrypted: Mapped[OptionalStrText]
     token_type: Mapped[Str255] = mapped_column(String(255), default="bearer")  # "bearer"
     expires_at: Mapped[NullableUtcDateTime]
+    refresh_token_expires_at: Mapped[NullableUtcDateTime]
     scopes: Mapped[OptionalStrText]
     key_version: Mapped[Str255] = mapped_column(String(255), default="v1")  # encryption key version
     created_at: Mapped[UtcDateTime]
