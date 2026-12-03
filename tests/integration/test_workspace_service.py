@@ -13,7 +13,7 @@ import pytest
 from ciq.config import get_settings
 from ciq.persistence.uow import UnitOfWork
 from ciq.services.workspaces import (
-    ROLE_ADMIN,
+    ROLE_MEMBER,
     STATUS_REMOVED,
     WorkspaceError,
     WorkspaceService,
@@ -45,7 +45,12 @@ INSTALLATION = {
     "account": {"login": "Vedant-Divate", "id": 1, "type": "User"},
     "target_type": "User",
     "repository_selection": "selected",
-    "permissions": {"metadata": "read", "actions": "read"},
+    "permissions": {
+        "metadata": "read",
+        "actions": "read",
+        "contents": "read",
+        "pull_requests": "read",
+    },
 }
 
 
@@ -63,6 +68,13 @@ def _handler(repositories=None, installations=None, repositories_status=200):
             return httpx.Response(
                 201,
                 json={"token": "ghs_fake_installation_token", "expires_at": 1893456000},
+            )
+        if path.startswith("/app/installations/"):
+            return httpx.Response(200, json=installs[0] if installs else INSTALLATION)
+        if path.startswith("/user/installations/") and path.endswith("/repositories"):
+            return httpx.Response(
+                200,
+                json={"repositories": [{**repo, "permissions": {"admin": True}} for repo in repos]},
             )
         if path == "/installation/repositories":
             if repositories_status != 200:
@@ -111,7 +123,7 @@ def test_connect_installation_creates_workspace_membership_and_repositories(
 
     assert summary.installation_id == INSTALLATION_ID
     assert summary.account_login == "Vedant-Divate"
-    assert summary.role == ROLE_ADMIN
+    assert summary.role == ROLE_MEMBER
     assert summary.repository_count == 1
     assert summary.monitored_repository_count == 0
 

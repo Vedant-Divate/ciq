@@ -764,6 +764,99 @@
         ]
       }
     },
+    "/api/installations/setup/callback": {
+      "get": {
+        "description": "Initialize a workspace only with setup proof and admin authority.\n\n``installation_id`` is untrusted; it is verified through the user's GitHub\naccount, the App installation record, the required permissions and\nrepository-level administrator rights.",
+        "operationId": "installation_setup_callback_api_installations_setup_callback_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "installation_id",
+            "required": true,
+            "schema": {
+              "title": "Installation Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "setup_action",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Setup Action"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Installation Setup Callback",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
+    "/api/installations/setup/start": {
+      "get": {
+        "description": "Start the GitHub installation flow with a browser-bound setup state.",
+        "operationId": "start_installation_setup_api_installations_setup_start_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Installation Setup",
+        "tags": [
+          "workspaces"
+        ]
+      }
+    },
     "/api/installations/{installation_id}/connect": {
       "post": {
         "description": "Verify an installation and map it to a CIQ workspace.\n\nThe installation id in the path is untrusted: the service verifies it\nagainst ``GET /user/installations`` for the signed-in user before any\nworkspace or repository row is written.",

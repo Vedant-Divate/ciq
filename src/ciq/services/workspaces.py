@@ -14,10 +14,13 @@ GitHub are display data only and are never used as an authorization key.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import quote
 from uuid import UUID
 
+from ciq.auth.authorization import InstallationSetupStore, get_installation_setup_store
 from ciq.config import get_settings
 from ciq.domain.types import now_utc
 from ciq.integrations.github.client import (
@@ -26,6 +29,10 @@ from ciq.integrations.github.client import (
     GitHubNotFound,
     GitHubTransientError,
     GitHubUnauthorized,
+)
+from ciq.integrations.github.permissions import (
+    InstallationPermissionError,
+    validate_installation_permissions,
 )
 from ciq.persistence.uow import unit_of_work
 
@@ -44,10 +51,17 @@ STATUS_NEEDS_REAUTH = "needs_reauth"
 class WorkspaceError(Exception):
     """Raised when a workspace operation cannot be completed."""
 
-    def __init__(self, message: str, status_code: int = 400, code: str = "WORKSPACE_ERROR") -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        code: str = "WORKSPACE_ERROR",
+        details: dict | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
+        self.details = details or {}
 
 
 @dataclass(frozen=True)
@@ -61,6 +75,7 @@ class InstallationIdentity:
     app_id: int
     repository_selection: str
     permissions: dict[str, str]
+    account_id: int | None = None
     suspended: bool = False
 
 
@@ -115,6 +130,7 @@ def _installation_identity(payload: dict) -> InstallationIdentity:
         app_id=int(payload.get("app_id") or 0),
         repository_selection=str(payload.get("repository_selection") or "selected"),
         permissions={str(k): str(v) for k, v in permissions.items()},
+        account_id=int(account["id"]) if account.get("id") is not None else None,
         suspended=bool(payload.get("suspended_at")),
     )
 
@@ -136,8 +152,13 @@ def _repository_record(repo) -> RepositoryRecord:
 class WorkspaceService:
     """Application service for workspaces and repositories."""
 
-    def __init__(self, github_client: GitHubClient | None = None) -> None:
+    def __init__(
+        self,
+        github_client: GitHubClient | None = None,
+        setup_store: InstallationSetupStore | None = None,
+    ) -> None:
         self._github_client = github_client
+        self._setup_store = setup_store or get_installation_setup_store()
         self._settings = get_settings()
 
     def _require_github(self) -> GitHubClient:
@@ -177,32 +198,118 @@ class WorkspaceService:
         installations.sort(key=lambda item: item.account_login.lower())
         return installations
 
+    def _app_installation(self, installation_id: int) -> InstallationIdentity:
+        """Fetch the authoritative installation record through the App JWT."""
+
+        github_client = self._require_github()
+        try:
+            payload = github_client.app_client.get_installation(installation_id)
+        except GitHubNotFound as exc:
+            raise WorkspaceError(
+                "GitHub installation no longer exists",
+                404,
+                "INSTALLATION_NOT_ACCESSIBLE",
+            ) from exc
+        except GitHubUnauthorized as exc:
+            raise WorkspaceError(
+                "GitHub rejected the App credentials",
+                403,
+                "INSTALLATION_NOT_ACCESSIBLE",
+            ) from exc
+        except GitHubTransientError as exc:
+            raise WorkspaceError(
+                f"GitHub is unavailable: {exc}",
+                502,
+                "GITHUB_UNAVAILABLE",
+            ) from exc
+        except GitHubClientError as exc:
+            raise WorkspaceError(
+                f"GitHub is unavailable: {exc}",
+                502,
+                "GITHUB_UNAVAILABLE",
+            ) from exc
+        return _installation_identity(payload)
+
     def verify_installation(
         self,
         access_token: str,
         installation_id: int,
     ) -> InstallationIdentity:
-        """Verify that the user really has access to an installation.
+        """Verify user access, App identity and the actual granted permissions.
 
-        The installation id supplied by the browser is untrusted: it is only
-        accepted when it appears in ``GET /user/installations`` for the
-        signed-in user and belongs to this CIQ GitHub App.
+        The browser-supplied installation id is untrusted. It is accepted only
+        when it is accessible to the signed-in user via ``/user/installations``,
+        belongs to this App, and the App-side installation record confirms all
+        four approved read-only permissions (ADR-0004).
         """
+
         installations = self.list_installations(access_token)
-        for installation in installations:
-            if installation.installation_id == installation_id:
-                configured_app_id = self._settings.github_app_id
-                if configured_app_id and installation.app_id != configured_app_id:
-                    raise WorkspaceError(
-                        "Installation belongs to a different GitHub App",
-                        403,
-                        "INSTALLATION_NOT_ACCESSIBLE",
-                    )
-                return installation
-        raise WorkspaceError(
-            "Installation is not accessible with the signed-in GitHub account",
-            404,
-            "INSTALLATION_NOT_ACCESSIBLE",
+        match = next(
+            (item for item in installations if item.installation_id == installation_id),
+            None,
+        )
+        if match is None:
+            raise WorkspaceError(
+                "Installation is not accessible with the signed-in GitHub account",
+                404,
+                "INSTALLATION_NOT_ACCESSIBLE",
+            )
+
+        configured_app_id = self._settings.github_app_id
+        if configured_app_id and match.app_id != configured_app_id:
+            raise WorkspaceError(
+                "Installation belongs to a different GitHub App",
+                403,
+                "INSTALLATION_NOT_ACCESSIBLE",
+            )
+
+        identity = self._app_installation(installation_id)
+        if configured_app_id and identity.app_id != configured_app_id:
+            raise WorkspaceError(
+                "Installation belongs to a different GitHub App",
+                403,
+                "INSTALLATION_NOT_ACCESSIBLE",
+            )
+        try:
+            validate_installation_permissions(identity.permissions)
+        except InstallationPermissionError as exc:
+            raise WorkspaceError(
+                "Installation is missing required read permissions",
+                403,
+                "PERMISSIONS_INSUFFICIENT",
+                details={"missing": exc.missing},
+            ) from exc
+        return identity
+
+    def verify_administrator_access(self, access_token: str, installation_id: int) -> bool:
+        """Return whether the user administers every repository in the install.
+
+        GitHub documents repository-level ``permissions.admin`` on
+        ``GET /user/installations/{id}/repositories``. It does not expose an
+        installation-level user role on ``GET /user/installations``.
+        """
+
+        github_client = self._require_github()
+        user_client = github_client.user_client(access_token)
+        try:
+            repositories = user_client.get_installation_repositories(installation_id)
+        except GitHubUnauthorized as exc:
+            raise WorkspaceError(
+                "GitHub authorization expired; sign in again",
+                401,
+                "NEEDS_REAUTH",
+            ) from exc
+        except GitHubClientError as exc:
+            raise WorkspaceError(
+                f"GitHub is unavailable: {exc}",
+                502,
+                "GITHUB_UNAVAILABLE",
+            ) from exc
+        finally:
+            user_client.close()
+
+        return bool(repositories) and all(
+            bool((repo.get("permissions") or {}).get("admin")) for repo in repositories
         )
 
     # -- workspaces -------------------------------------------------------
@@ -245,14 +352,16 @@ class WorkspaceService:
                 user_uuid,
             )
             if member is None:
+                # A listing in /user/installations is not proof of
+                # administration. Administrator rights require the setup flow.
                 uow.workspace_members.add_member(
                     workspace_id=workspace.id,
                     user_id=user_uuid,
-                    role=ROLE_ADMIN,
+                    role=ROLE_MEMBER,
                 )
             elif member.revoked_at is not None:
                 member.revoked_at = None
-                member.role = ROLE_ADMIN
+                member.role = ROLE_MEMBER
                 uow.session.add(member)
                 uow.session.flush()
 
@@ -266,9 +375,140 @@ class WorkspaceService:
                     "installation_id": identity.installation_id,
                     "account_login": identity.account_login,
                     "account_type": identity.account_type,
+                    "admin_granted": False,
                 },
             )
 
+            workspace_id = workspace.id
+
+        self.sync_repositories(str(workspace_id))
+        return self.get_workspace_summary(str(workspace_id), user_id=str(user_uuid))
+
+    def start_installation_setup(self, *, user_id: str) -> tuple[str, str, str]:
+        """Create a browser-bound setup state and the GitHub install URL.
+
+        Returns ``(state, browser_nonce, installation_url)``. GitHub documents
+        that ``state`` may be added to the installation URL and is preserved
+        across the flow; it does not document that the setup callback returns
+        ``state``, so the callback also accepts a user+nonce lookup.
+        """
+
+        slug = self._settings.github_app_slug
+        if not slug:
+            raise WorkspaceError(
+                "GitHub App slug is not configured",
+                500,
+                "GITHUB_NOT_CONFIGURED",
+            )
+        nonce = secrets.token_urlsafe(32)
+        state = self._setup_store.create(user_id=user_id, browser_nonce=nonce)
+        url = (
+            f"https://github.com/apps/{quote(slug, safe='')}/installations/new"
+            f"?state={quote(state, safe='')}"
+        )
+        return state, nonce, url
+
+    def initialize_from_setup(
+        self,
+        *,
+        user_id: str,
+        github_user_id: int,
+        access_token: str,
+        installation_id: int,
+        browser_nonce: str | None,
+        state: str | None = None,
+    ) -> WorkspaceSummary:
+        """Initialize a workspace only after setup and admin proof succeed.
+
+        The setup callback's ``installation_id`` is untrusted. Admin authority
+        is proved either by owning a personal installation account or by the
+        documented repository-level ``permissions.admin`` flags returned for
+        the signed-in user. A plain listing in ``/user/installations`` never
+        grants ``ROLE_ADMIN``.
+        """
+
+        record = self._setup_store.get(
+            state,
+            user_id=user_id,
+            browser_nonce=browser_nonce,
+        )
+        if record is None:
+            raise WorkspaceError(
+                "Invalid, expired or replayed installation setup state",
+                400,
+                "INVALID_SETUP_STATE",
+            )
+
+        identity = self.verify_installation(access_token, installation_id)
+        owned_personal_account = (
+            identity.account_type.lower() in {"user", "individual"}
+            and identity.account_id == github_user_id
+        )
+        admin_proof = "account_owner"
+        if not owned_personal_account:
+            if not self.verify_administrator_access(access_token, installation_id):
+                raise WorkspaceError(
+                    "User does not administer the installation's repositories",
+                    403,
+                    "INSTALLATION_ADMIN_REQUIRED",
+                )
+            admin_proof = "repository_admin"
+
+        # Consume only after every authorization check succeeded.
+        self._setup_store.consume(record.state)
+
+        user_uuid = _as_uuid(user_id, field="user id")
+        with unit_of_work() as uow:
+            workspace = uow.workspaces.get_by_installation_id(identity.installation_id)
+            if workspace is None:
+                workspace = uow.workspaces.create(
+                    installation_id=identity.installation_id,
+                    account_login=identity.account_login,
+                    account_type=identity.account_type,
+                    status=STATUS_ACTIVE,
+                )
+            else:
+                workspace.account_login = identity.account_login
+                workspace.account_type = identity.account_type
+                if workspace.status in {STATUS_REMOVED, STATUS_SUSPENDED}:
+                    workspace.status = STATUS_ACTIVE
+                    workspace.uninstalled_at = None
+                uow.session.add(workspace)
+                uow.session.flush()
+
+            other_admin = any(
+                member.user_id != user_uuid
+                and member.revoked_at is None
+                and member.role == ROLE_ADMIN
+                for member in uow.workspace_members.list_for_workspace(workspace.id)
+            )
+            granted_admin = not other_admin
+            member = uow.workspace_members.find_by_user_and_workspace(workspace.id, user_uuid)
+            if member is None:
+                uow.workspace_members.add_member(
+                    workspace_id=workspace.id,
+                    user_id=user_uuid,
+                    role=ROLE_ADMIN if granted_admin else ROLE_MEMBER,
+                )
+            else:
+                member.revoked_at = None
+                if granted_admin:
+                    member.role = ROLE_ADMIN
+                uow.session.add(member)
+                uow.session.flush()
+
+            uow.audit_events.record(
+                workspace_id=workspace.id,
+                actor_user_id=user_uuid,
+                event_type="workspace.initialized_by_setup",
+                target_type="workspace",
+                target_id=str(workspace.id),
+                metadata_json={
+                    "installation_id": identity.installation_id,
+                    "admin_proof": admin_proof,
+                    "admin_granted": granted_admin,
+                },
+            )
             workspace_id = workspace.id
 
         self.sync_repositories(str(workspace_id))

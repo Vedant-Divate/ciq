@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import RedirectResponse
 
 from ciq.api.contracts import (
     ConnectInstallationResponse,
@@ -36,40 +37,13 @@ from ciq.api.dependencies import (
 from ciq.api.errors import ApiError
 from ciq.auth.session import SessionData
 from ciq.config import get_settings
-from ciq.services.auth import AuthService
+from ciq.integrations.github.permissions import READ_ONLY_GUARANTEES, permission_manifest
+from ciq.services.auth import AuthError, AuthService
 from ciq.services.workspaces import WorkspaceError, WorkspaceService
 
 router = APIRouter(tags=["workspaces"])
 
-#: Read-only permission set CIQ requests from its GitHub App.
-PERMISSION_SCOPES = (
-    PermissionScope(
-        scope="metadata",
-        access="read",
-        reason="Identify the installation and the repositories it contains.",
-    ),
-    PermissionScope(
-        scope="actions",
-        access="read",
-        reason="Read workflow run metadata and job logs after a failure.",
-    ),
-    PermissionScope(
-        scope="contents",
-        access="read",
-        reason="Read commit metadata and selected changed-file context.",
-    ),
-    PermissionScope(
-        scope="pull_requests",
-        access="read",
-        reason="Read linked pull request titles and numbers for context.",
-    ),
-)
-
-PERMISSION_GUARANTEES = (
-    "CIQ never writes to a repository, reruns a workflow, creates a branch or pull request.",
-    "CIQ never executes repository code or shell commands.",
-    "Installation access tokens are minted per request and never stored.",
-)
+SETUP_COOKIE_NAME = "ciq_setup"
 
 
 def _workspace_response(workspace) -> WorkspaceSummaryResponse:
@@ -100,7 +74,10 @@ def _repository_response(repo) -> RepositoryResponse:
 
 
 def _access_token(auth_service: AuthService, session: SessionData) -> str:
-    token = auth_service.load_user_access_token(session.user_id)
+    try:
+        token = auth_service.load_user_access_token(session.user_id)
+    except AuthError as exc:
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     if not token:
         raise ApiError(
             "NEEDS_REAUTH",
@@ -117,8 +94,8 @@ async def permissions() -> PermissionManifestResponse:
     settings = get_settings()
     return PermissionManifestResponse(
         app_slug=settings.github_app_slug,
-        scopes=list(PERMISSION_SCOPES),
-        guarantees=list(PERMISSION_GUARANTEES),
+        scopes=[PermissionScope(**item) for item in permission_manifest()],
+        guarantees=list(READ_ONLY_GUARANTEES),
     )
 
 
@@ -134,7 +111,7 @@ async def list_installations(
     try:
         installations = workspace_service.list_installations(access_token)
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
 
     return InstallationListResponse(
         installations=[
@@ -151,6 +128,69 @@ async def list_installations(
             for installation in installations
         ]
     )
+
+
+@router.get("/api/installations/setup/start")
+async def start_installation_setup(
+    session: SessionData = Depends(get_current_session),  # noqa: B008
+    workspace_service: WorkspaceService = Depends(get_workspace_service),  # noqa: B008
+) -> RedirectResponse:
+    """Start the GitHub installation flow with a browser-bound setup state."""
+
+    settings = get_settings()
+    try:
+        _, nonce, installation_url = workspace_service.start_installation_setup(
+            user_id=session.user_id
+        )
+    except WorkspaceError as exc:
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
+
+    response = RedirectResponse(installation_url, status_code=302)
+    response.set_cookie(
+        SETUP_COOKIE_NAME,
+        nonce,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+        path="/",
+        max_age=settings.oauth_state_ttl_seconds,
+    )
+    return response
+
+
+@router.get("/api/installations/setup/callback")
+async def installation_setup_callback(
+    request: Request,
+    installation_id: int,
+    state: str | None = None,
+    setup_action: str | None = None,
+    session: SessionData = Depends(get_current_session),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
+    workspace_service: WorkspaceService = Depends(get_workspace_service),  # noqa: B008
+) -> RedirectResponse:
+    """Initialize a workspace only with setup proof and admin authority.
+
+    ``installation_id`` is untrusted; it is verified through the user's GitHub
+    account, the App installation record, the required permissions and
+    repository-level administrator rights.
+    """
+
+    access_token = _access_token(auth_service, session)
+    try:
+        workspace_service.initialize_from_setup(
+            user_id=session.user_id,
+            github_user_id=session.github_user_id,
+            access_token=access_token,
+            installation_id=installation_id,
+            browser_nonce=request.cookies.get(SETUP_COOKIE_NAME),
+            state=state,
+        )
+    except WorkspaceError as exc:
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
+
+    response = RedirectResponse("/app", status_code=302)
+    response.delete_cookie(SETUP_COOKIE_NAME, path="/")
+    return response
 
 
 @router.post(
@@ -179,7 +219,7 @@ async def connect_installation(
         )
         repositories = workspace_service.list_repositories(workspace.id)
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
 
     return ConnectInstallationResponse(
         workspace=_workspace_response(workspace),
@@ -197,7 +237,7 @@ async def list_workspaces(
     try:
         workspaces = workspace_service.list_workspaces(session.user_id)
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return WorkspaceListResponse(
         workspaces=[_workspace_response(workspace) for workspace in workspaces]
     )
@@ -216,7 +256,7 @@ async def get_workspace(
             user_id=str(access.user_id),
         )
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return _workspace_response(workspace)
 
 
@@ -233,7 +273,7 @@ async def list_repositories(
     try:
         repositories = workspace_service.list_repositories(str(access.workspace_id))
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return RepositoryListResponse(
         repositories=[_repository_response(repo) for repo in repositories]
     )
@@ -259,7 +299,7 @@ async def update_repository_monitoring(
             monitoring_enabled=payload.monitoring_enabled,
         )
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return _repository_response(repo)
 
 
@@ -273,7 +313,7 @@ async def sync_repositories(
     try:
         repositories = workspace_service.sync_repositories(str(access.workspace_id))
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return RepositoryListResponse(
         repositories=[_repository_response(repo) for repo in repositories]
     )
@@ -299,5 +339,5 @@ async def disconnect_workspace(
             user_id=str(access.user_id),
         )
     except WorkspaceError as exc:
-        raise ApiError(exc.code, str(exc), exc.status_code) from exc
+        raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
     return DisconnectResponse(workspace_id=str(access.workspace_id), disconnected=True)

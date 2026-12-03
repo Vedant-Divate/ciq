@@ -112,6 +112,86 @@ class OAuthStateStore:
         return self._ttl
 
 
+@dataclass
+class InstallationSetupState:
+    """One browser-bound installation/setup initialization attempt."""
+
+    state: str
+    user_id: str
+    browser_nonce_hash: str
+    created_at: float
+    used: bool = False
+
+    def is_expired(self, ttl_seconds: float) -> bool:
+        return time.time() - self.created_at > ttl_seconds
+
+    def matches_browser_nonce(self, nonce: str | None) -> bool:
+        if not nonce:
+            return False
+        return hmac.compare_digest(self.browser_nonce_hash, hash_nonce(nonce))
+
+
+class InstallationSetupStore:
+    """Short-lived, single-use state for the installation setup flow.
+
+    GitHub documents ``installation_id`` on the setup callback but does not
+    guarantee that ``state`` or ``setup_action`` is returned there. A pending
+    state is therefore looked up by signed-in user and browser nonce as well
+    as by the optional state token, and is consumed on the first successful
+    callback.
+    """
+
+    def __init__(self, ttl_seconds: float | None = None) -> None:
+        default_ttl = float(get_settings().oauth_state_ttl_seconds)
+        self._ttl = ttl_seconds if ttl_seconds is not None else default_ttl
+        self._states: dict[str, InstallationSetupState] = {}
+
+    def create(self, *, user_id: str, browser_nonce: str) -> str:
+        state = secrets.token_urlsafe(32)
+        self._states[state] = InstallationSetupState(
+            state=state,
+            user_id=user_id,
+            browser_nonce_hash=hash_nonce(browser_nonce),
+            created_at=time.time(),
+        )
+        return state
+
+    def get(
+        self,
+        state: str | None,
+        *,
+        user_id: str,
+        browser_nonce: str | None,
+    ) -> InstallationSetupState | None:
+        """Find a live state by token, or by owner plus browser nonce."""
+
+        record: InstallationSetupState | None = None
+        if state:
+            record = self._states.get(state)
+            if record is not None and record.state != state:
+                return None
+        else:
+            for candidate in self._states.values():
+                if candidate.user_id == user_id:
+                    record = candidate
+                    break
+        if record is None or record.used or record.user_id != user_id:
+            return None
+        if record.is_expired(self._ttl):
+            self._states.pop(record.state, None)
+            return None
+        if not record.matches_browser_nonce(browser_nonce):
+            return None
+        return record
+
+    def consume(self, state: str) -> None:
+        """Mark a state used, rejecting replay of the same callback."""
+
+        record = self._states.get(state)
+        if record is not None and not record.used:
+            record.used = True
+
+
 _oauth_state_store: OAuthStateStore | None = None
 
 
@@ -120,3 +200,13 @@ def get_oauth_state_store() -> OAuthStateStore:
     if _oauth_state_store is None:
         _oauth_state_store = OAuthStateStore()
     return _oauth_state_store
+
+
+_installation_setup_store: InstallationSetupStore | None = None
+
+
+def get_installation_setup_store() -> InstallationSetupStore:
+    global _installation_setup_store
+    if _installation_setup_store is None:
+        _installation_setup_store = InstallationSetupStore()
+    return _installation_setup_store
