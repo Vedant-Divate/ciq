@@ -1,77 +1,14 @@
 @import "tailwindcss";
 
-/*
- * Vercel-derived design tokens (OpenDesignMD /designs/vercel).
- * Proprietary Geist faces are substituted with Inter + JetBrains Mono, as
- * documented by the source DESIGN.md. The hero mesh gradient is intentionally
- * omitted: a triage console stays restrained. No endpoint or copy changed.
- */
 @theme {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-
-  /* Four-step neutral ladder: canvas, soft, soft-2, ink */
-  --color-slate-50: #fafafa;
-  --color-slate-100: #f5f5f5;
-  --color-slate-200: #ebebeb;
-  --color-slate-300: #a1a1a1;
-  --color-slate-400: #888888;
-  --color-slate-500: #888888;
-  --color-slate-600: #4d4d4d;
-  --color-slate-700: #4d4d4d;
-  --color-slate-800: #171717;
-  --color-slate-900: #171717;
-  --color-slate-950: #171717;
-
-  /* Link / soft-link / pressed-link */
-  --color-blue-50: #d3e5ff;
-  --color-blue-100: #d3e5ff;
-  --color-blue-600: #0070f3;
-  --color-blue-700: #0070f3;
-  --color-blue-800: #0761d1;
-  --color-blue-900: #0761d1;
-
-  /* Semantic states, paired with text labels in the UI */
-  --color-emerald-800: #0070f3;
-  --color-amber-800: #ab570a;
-  --color-red-700: #c50000;
-
-  /* Vercel radii: 6 / 8 / 12 / 16 */
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
-  --radius-2xl: 16px;
-
-  /* Stacked understated elevation, never a single heavy drop */
-  --shadow-xs: 0 0 0 1px rgba(0, 0, 0, 0.08);
-  --shadow-lg: 0 1px 1px rgba(0, 0, 0, 0.02), 0 2px 2px rgba(0, 0, 0, 0.04),
-    0 0 0 1px rgba(0, 0, 0, 0.04);
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
-  }
-
-  h1,
-  h2,
-  h3 {
-    font-weight: 600;
-    letter-spacing: -0.03em;
-  }
-
-  code,
-  pre,
-  kbd,
-  .font-mono {
-    font-family: var(--font-mono);
-  }
-
-  ::selection {
-    background: #171717;
-    color: #f2f2f2;
   }
 
   @media (prefers-reduced-motion: reduce) {

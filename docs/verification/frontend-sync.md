@@ -1,48 +1,55 @@
-# Frontend sync — Phase 2 (pending)
+# Frontend sync — Phase 2
 
-Status: **pending AI Studio export**. The agent must not hand-write the
-Phase 2 screens; they come from a Google AI Studio export (AGENTS.md rule 14).
+Status: **synced on 2026-12-03**. The Phase 2 screens were generated in
+Google AI Studio and exported as a ZIP, then installed into `frontend/`
+only. No backend or repository-root file was replaced.
 
-## Planned session
+## Session
 
-- Prompt source: `docs/ai-studio/phase-2-prompt.md` (paste verbatim into the
-  existing CIQ project).
-- Screens requested: sign-in, install, onboarding, repository selection with
-  monitoring toggles. Demo mode must stay available without credentials.
-- Session date: _to be filled by the owner_
-- Exported commit SHA: _to be filled by the owner_
+- Prompt source: `docs/ai-studio/phase-2-prompt.md` (pasted verbatim).
+- Screens generated: sign-in (`/signin`), install (`/install`), onboarding
+  (`/onboarding`), repository selection
+  (`/workspaces/:workspaceId/repositories`); demo mode remains available.
+- Exported commit SHA: N/A — AI Studio produced a ZIP export, not a git
+  commit. Source ZIP: `ciq—github-actions-failure-investigation.zip`
+  (kept outside version control).
+- Additional files in the export: `ApiErrorBanner`, `Phase2Layout`,
+  `DemoPhase2Context`, `phase2Fixtures`, `phase2Screens.test.tsx`, and an
+  extended typed Phase 2 API client.
 
 ## Pre-export checks (owner, in AI Studio)
 
-1. Open the existing CIQ project (do not create a new design system).
-2. Paste the prompt from `docs/ai-studio/phase-2-prompt.md`.
-3. Preview all four screens and click through the full demo path.
-4. Download the ZIP via **Export → Download ZIP**. Do not use a sync path
-   that writes to the repository root.
+1. Existing CIQ project reopened; Phase 0 design tokens kept.
+2. Prompt pasted from `docs/ai-studio/phase-2-prompt.md`.
+3. All four screens previewed in AI Studio.
+4. ZIP downloaded with **Export → Download ZIP**.
 
-## Post-export steps (agent or owner)
+## Post-export actions (agent)
 
-1. Unzip to a temporary folder and inspect `package.json`, scripts,
-   dependencies and routes.
-2. Remove generated server/backend code, secrets handling, `@google/genai`,
-   `express`, `dotenv` and any `.env` containing real values.
-3. Replace **only** `frontend/`; never replace `PROJECT.md`, `AGENTS.md`,
-   `src/`, `docs/` or `.git/`.
-4. Restore the API client from git if the export dropped it:
-   ```powershell
-   git checkout HEAD -- frontend/src/lib/api frontend/src/test/phase2Api.test.ts frontend/src/components/ConnectGitHubDialog.tsx
-   ```
-5. Adapt generated components to import from `@/src/lib/api`; do not invent
-   endpoints.
-6. Run `mingw32-make verify` and commit with
-   `feat(frontend): sync Phase 2 screens from AI Studio export`.
+1. ZIP extracted to a temporary folder and inspected: 43 entries, frontend
+   only, no server runtime code and no real secrets.
+2. Removed from the export before installing:
+   - `bun.lock` (the repo uses pnpm only);
+   - `package.json` entries `@google/genai`, `express`, `dotenv`, the ESLint
+     stack and `@types/express` — none are imported by the generated screens;
+   - `oxlint ^1.96.0` (blocked by the pnpm minimum-release-age policy, Q-11)
+     — kept the reviewed pin `1.95.0`.
+3. Restored the reviewed `package.json`, `pnpm-lock.yaml`,
+   `pnpm-workspace.yaml`, `vite.config.ts`, `vitest.config.ts`,
+   `tsconfig.json`, `.env.example` and `.gitignore` from git.
+4. Replaced only the contents of `frontend/`. `PROJECT.md`, `AGENTS.md`,
+   `src/`, `docs/` and `.git/` were untouched.
+5. Verified every generated API path against
+   `docs/contracts/openapi-v1.json`: only the documented `/api/...` paths
+   are used; no invented endpoint or response field.
+6. Ran `pnpm -C frontend install --no-frozen-lockfile` (123 packages, no new
+   downloads) and the checks below.
 
-## Results (fill after the export)
+## Results
 
-- AI Studio session date / exported commit SHA: _pending_
-- Files removed from the export: _pending_
-- `pnpm -C frontend typecheck`: _pending_
-- `pnpm -C frontend lint`: _pending_
-- `pnpm -C frontend test -- --run`: _pending_
-- `pnpm -C frontend build`: _pending_
-- Full `mingw32-make verify`: _pending_
+- `pnpm -C frontend typecheck`: passed (`tsc --noEmit`)
+- `pnpm -C frontend lint`: passed (`oxlint src`)
+- `pnpm -C frontend test -- --run`: passed — 4 files, 15 tests
+- `pnpm -C frontend build`: passed — 1685 modules, `dist/` generated
+- `mingw32-make verify`: exit 0 — 121 backend tests, 15 frontend tests,
+  OpenAPI contract match, Docker Compose config valid

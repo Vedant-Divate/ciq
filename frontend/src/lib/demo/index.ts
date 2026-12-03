@@ -11,3 +11,13 @@ export {
   type DemoRepositoryRecord,
   type DemoSummaryCardData,
 } from './fixtures';
+export {
+  DEMO_PHASE2_INITIAL_REPOSITORIES,
+  DEMO_PHASE2_INITIAL_WORKSPACES,
+  DEMO_PHASE2_INSTALLATIONS,
+  DEMO_PHASE2_ME,
+  DEMO_PHASE2_PERMISSIONS,
+  DEMO_PHASE2_SANDBOX_WORKSPACE_ID,
+  DEMO_PHASE2_WORKSPACE_ID,
+} from './phase2Fixtures';
+export {DemoPhase2Provider, useDemoPhase2} from './DemoPhase2Context';

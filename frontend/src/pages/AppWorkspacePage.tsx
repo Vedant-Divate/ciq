@@ -113,7 +113,7 @@ export function AppWorkspacePage() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
       <a
         href="#workspace-main"
-        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-[#171717] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-none"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-blue-700 focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white focus:outline-none"
       >
         Skip to workspace content
       </a>
@@ -175,6 +175,32 @@ export function AppWorkspacePage() {
                 Backend status
               </a>
             </nav>
+
+            <div className="mt-5 border-t border-slate-200 pt-4">
+              <p className="px-3 text-xs font-medium text-slate-500">
+                GitHub App setup
+              </p>
+              <nav aria-label="Account and setup" className="mt-2 flex flex-wrap gap-1 lg:flex-col">
+                <Link
+                  to="/signin"
+                  className="inline-flex min-h-10 items-center rounded-md px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  Sign in
+                </Link>
+                <Link
+                  to="/install"
+                  className="inline-flex min-h-10 items-center rounded-md px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  Install app
+                </Link>
+                <Link
+                  to="/onboarding"
+                  className="inline-flex min-h-10 items-center rounded-md px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  Onboarding
+                </Link>
+              </nav>
+            </div>
           </div>
 
           <div className="hidden lg:block border-t border-slate-200 pt-4">

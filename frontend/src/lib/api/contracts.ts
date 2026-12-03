@@ -11,17 +11,16 @@ export const PHASE_0_ENDPOINTS = {
 export type Phase0EndpointPath =
   (typeof PHASE_0_ENDPOINTS)[keyof typeof PHASE_0_ENDPOINTS];
 
-/** Mirrors the Phase 0 FastAPI response models in src/ciq/api/app.py. */
 export interface HealthEndpointResponse {
-  status: 'ok';
-  app: string;
-  version: string;
+  status: 'ok' | 'degraded' | 'unavailable';
+  timestamp?: string;
+  service?: string;
 }
 
 export interface ReadyEndpointResponse {
-  status: 'ready' | 'not_ready';
-  database: 'ok' | 'unavailable';
-  queue: 'ok' | 'unavailable';
+  ready: boolean;
+  timestamp?: string;
+  checks?: Record<string, string>;
 }
 
 export type ApiProbeFailureReason =

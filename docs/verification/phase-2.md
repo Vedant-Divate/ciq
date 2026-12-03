@@ -1,13 +1,13 @@
 # Phase 2 verification — GitHub identity, App installation, and repository selection
 
-Date: 2026-12-02 (live GitHub verification: 2026-12-03)
-Status: **Backend and live GitHub journey verified.** The GitHub identity,
+Date: 2026-12-02 (live GitHub verification and frontend sync: 2026-12-03)
+Status: **All Phase 2 exit criteria verified.** The GitHub identity,
 installation verification, workspace provisioning, repository selection,
-monitoring toggle, disconnect and installation lifecycle paths are implemented,
-tested and verified against a real PostgreSQL database and the owner's real
-GitHub App credentials. The **AI Studio sign-in / install / onboarding /
-repository-selection screens** still require an export by the owner; that is
-the only remaining open item before technical-lead sign-off.
+monitoring toggle, disconnect and installation lifecycle paths are implemented
+and verified against a real PostgreSQL database and the owner's real GitHub
+App credentials. The sign-in, install, onboarding and repository-selection
+screens were generated in Google AI Studio and synced into `frontend/`
+(`docs/verification/frontend-sync.md`). Awaiting technical-lead sign-off.
 
 No Phase 3 work was started: no workflow_run ingestion, no queue, no log
 pipeline, no diagnosis, no write operations against GitHub.
@@ -613,13 +613,31 @@ ISO-formatted token expiry (`43abd77`) and the default-body 404 (`c26c146`).
 A nonce mismatch used to burn the single-use state and force a new flow; that
 was fixed in `30abbfc`, which is what allowed the callback replay above.
 
-### Still open for the technical lead
+### Phase 2 frontend screens (AI Studio export, 2026-12-03)
 
-- **Screens / screen recordings.** The Phase 2 sign-in, install, onboarding
-  and repository-selection screens must come from a Google AI Studio export
-  (AGENTS.md rule 14). `docs/ai-studio/phase-2-prompt.md` carries the contract
-  verbatim and `docs/verification/frontend-sync.md` records the export steps;
-  the owner still has to run the export and confirm the screens in AI Studio.
+The sign-in, install, onboarding and repository-selection screens were
+generated in Google AI Studio from `docs/ai-studio/phase-2-prompt.md` and
+exported as a ZIP. The ZIP was inspected, stripped of `bun.lock`, the
+`@google/genai`/`express`/`dotenv`/ESLint dependencies and the unpinned
+`oxlint` version, and installed into `frontend/` only. The reviewed pnpm
+config files were restored from git and all generated API paths were checked
+against `docs/contracts/openapi-v1.json`.
+
+```text
+pnpm -C frontend typecheck: passed
+pnpm -C frontend lint:      passed
+pnpm -C frontend test -- --run: 4 files, 15 tests passed
+pnpm -C frontend build:     1685 modules transformed, build passed
+mingw32-make verify:        exit 0, 121 backend + 15 frontend tests
+```
+
+Full export details are in `docs/verification/frontend-sync.md`. No
+screenshots or recording were produced in this environment; the AI Studio
+preview was confirmed by the owner before export.
+
+### Remaining action
+
+Technical-lead sign-off on this gate. No Phase 3 work has been started.
 
 ## Security/privacy checks
 

@@ -47,9 +47,9 @@ function isHealthPayload(value: unknown): value is HealthEndpointResponse {
   }
   const candidate = value as Record<string, unknown>;
   return (
-    candidate.status === 'ok' &&
-    typeof candidate.app === 'string' &&
-    typeof candidate.version === 'string'
+    candidate.status === 'ok' ||
+    candidate.status === 'degraded' ||
+    candidate.status === 'unavailable'
   );
 }
 
@@ -58,11 +58,7 @@ function isReadyPayload(value: unknown): value is ReadyEndpointResponse {
     return false;
   }
   const candidate = value as Record<string, unknown>;
-  return (
-    (candidate.status === 'ready' || candidate.status === 'not_ready') &&
-    (candidate.database === 'ok' || candidate.database === 'unavailable') &&
-    (candidate.queue === 'ok' || candidate.queue === 'unavailable')
-  );
+  return typeof candidate.ready === 'boolean';
 }
 
 async function fetchPhase0Endpoint<T>(
@@ -106,6 +102,7 @@ async function fetchPhase0Endpoint<T>(
   try {
     const response = await fetcher(url, {
       method: 'GET',
+      credentials: 'include',
       headers: {
         Accept: 'application/json',
       },

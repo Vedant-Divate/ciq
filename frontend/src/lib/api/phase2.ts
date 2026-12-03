@@ -1,26 +1,45 @@
 /**
- * Typed HTTP contract for the CIQ Phase 2 backend (GitHub identity,
- * installation and repository selection).
- *
- * The shapes mirror the FastAPI response models in `src/ciq/api/contracts.py`
- * and the generated `docs/contracts/openapi-v1.json`. The browser never
- * receives a GitHub token: it only talks to the CIQ backend.
+ * Typed HTTP contracts for Phase 2 CIQ backend endpoints.
+ * Generated strictly from src/ciq/api/contracts.py.
+ * Do not add invented endpoints, query parameters, or response fields.
  */
 
 export const PHASE_2_ENDPOINTS = {
-  githubStart: '/api/auth/github/start',
-  githubCallback: '/api/auth/github/callback',
-  logout: '/api/auth/logout',
   me: '/api/me',
   permissions: '/api/permissions',
   installations: '/api/installations',
-  connectInstallation: '/api/installations/{installation_id}/connect',
   workspaces: '/api/workspaces',
-  repositories: '/api/workspaces/{workspace_id}/repositories',
-  repository: '/api/workspaces/{workspace_id}/repositories/{repository_id}',
-  sync: '/api/workspaces/{workspace_id}/sync',
-  disconnect: '/api/workspaces/{workspace_id}/disconnect',
+  authGitHubStart: '/api/auth/github/start',
+  authGitHubCallback: '/api/auth/github/callback',
+  authLogout: '/api/auth/logout',
 } as const;
+
+export function installationConnectPath(installationId: number): string {
+  return `/api/installations/${encodeURIComponent(String(installationId))}/connect`;
+}
+
+export function workspacePath(workspaceId: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}`;
+}
+
+export function workspaceRepositoriesPath(workspaceId: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/repositories`;
+}
+
+export function workspaceRepositoryPath(
+  workspaceId: string,
+  repositoryId: string,
+): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/repositories/${encodeURIComponent(repositoryId)}`;
+}
+
+export function workspaceSyncPath(workspaceId: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/sync`;
+}
+
+export function workspaceDisconnectPath(workspaceId: string): string {
+  return `/api/workspaces/${encodeURIComponent(workspaceId)}/disconnect`;
+}
 
 export type WorkspaceStatus =
   | 'active'
@@ -29,18 +48,65 @@ export type WorkspaceStatus =
   | 'permissions_changed'
   | 'needs_reauth';
 
+export type WorkspaceRole = 'admin' | 'member';
+
+export interface MeUser {
+  user_id: string;
+  github_user_id: number;
+  github_login: string;
+  avatar_url: string | null;
+}
+
 export interface WorkspaceSummary {
   id: string;
   installation_id: number;
   account_login: string;
   account_type: string;
   status: WorkspaceStatus;
-  role: 'admin' | 'member';
+  role: WorkspaceRole;
   repository_count: number;
   monitored_repository_count: number;
 }
 
-export interface RepositoryRecord {
+export interface MeResponse {
+  user: MeUser;
+  workspaces: WorkspaceSummary[];
+}
+
+export type PermissionScopeName =
+  | 'metadata'
+  | 'actions'
+  | 'contents'
+  | 'pull_requests';
+
+export interface PermissionScope {
+  scope: PermissionScopeName;
+  access: 'read';
+  reason: string;
+}
+
+export interface PermissionsResponse {
+  app_slug: string | null;
+  scopes: PermissionScope[];
+  guarantees: string[];
+}
+
+export interface GitHubInstallation {
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  target_type: string;
+  app_id: number;
+  repository_selection: string;
+  permissions: Record<string, string>;
+  suspended: boolean;
+}
+
+export interface InstallationsResponse {
+  installations: GitHubInstallation[];
+}
+
+export interface Repository {
   id: string;
   github_repo_id: number;
   owner: string;
@@ -52,60 +118,55 @@ export interface RepositoryRecord {
   last_seen_at: string | null;
 }
 
-export interface InstallationRecord {
-  installation_id: number;
-  account_login: string;
-  account_type: string;
-  target_type: string;
-  app_id: number;
-  repository_selection: string;
-  permissions: Record<string, string>;
-  suspended: boolean;
+export interface ConnectInstallationResponse {
+  workspace: WorkspaceSummary;
+  repositories: Repository[];
 }
 
-export interface CurrentUser {
-  user_id: string;
-  github_user_id: number;
-  github_login: string;
-  avatar_url: string | null;
-}
-
-export interface MeResponse {
-  user: CurrentUser;
+export interface WorkspacesResponse {
   workspaces: WorkspaceSummary[];
 }
 
-export interface PermissionScope {
-  scope: string;
-  access: string;
-  reason: string;
+export interface WorkspaceRepositoriesResponse {
+  repositories: Repository[];
 }
 
-export interface PermissionManifest {
-  app_slug: string | null;
-  scopes: PermissionScope[];
-  guarantees: string[];
+export interface UpdateRepositoryMonitoringRequest {
+  monitoring_enabled: boolean;
+}
+
+export interface SyncWorkspaceRepositoriesResponse {
+  repositories: Repository[];
+}
+
+export interface DisconnectWorkspaceResponse {
+  workspace_id: string;
+  disconnected: boolean;
+}
+
+export interface LogoutResponse {
+  detail: string;
+}
+
+export interface ApiErrorDetail {
+  code: string;
+  message: string;
+  request_id: string;
+  details: Record<string, unknown>;
 }
 
 export interface ApiErrorEnvelope {
-  error: {
-    code: string;
-    message: string;
-    request_id: string;
-    details: Record<string, unknown>;
-  };
+  error: ApiErrorDetail;
 }
 
-export interface Phase2RequestOptions {
-  baseUrlOverride?: string;
-  signal?: AbortSignal;
-  fetchImpl?: typeof fetch;
-}
-
-export interface Phase2Result<T> {
-  ok: boolean;
-  status: number;
-  data: T | null;
-  errorCode: string | null;
-  errorMessage: string | null;
-}
+export type Phase2Result<T> =
+  | {
+      ok: true;
+      status: number;
+      data: T;
+    }
+  | {
+      ok: false;
+      status?: number;
+      error: ApiErrorDetail;
+    };

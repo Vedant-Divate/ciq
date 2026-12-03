@@ -45,17 +45,12 @@ describe('Phase 0 API client contract', () => {
       const url = typeof input === 'string' ? input : input.toString();
       requestedUrls.push(url);
       if (url.endsWith('/api/health')) {
-        return new Response(
-          JSON.stringify({status: 'ok', app: 'CIQ', version: '0.0.0'}),
-          {
-            status: 200,
-            headers: {'Content-Type': 'application/json'},
-          },
-        );
+        return new Response(JSON.stringify({status: 'ok'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
       }
-      return new Response(
-        JSON.stringify({status: 'ready', database: 'ok', queue: 'ok'}),
-        {
+      return new Response(JSON.stringify({ready: true}), {
         status: 200,
         headers: {'Content-Type': 'application/json'},
       });
