@@ -153,7 +153,7 @@ uv run pytest -q
 ........................................................................ [ 45%]
 ........................................................................ [ 90%]
 ...............                                                          [100%]
-181 passed, 7 warnings in 7.51s
+184 passed, 7 warnings in 26.01s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -173,7 +173,7 @@ $ vite build
 ```
 
 These are the counts from the final run after the security and end-to-end
-integration corrections: 181 backend tests and 19 frontend tests across 5
+integration and CORS corrections: 184 backend tests and 19 frontend tests across 5
 frontend test files. Earlier numbers in this document (118/13/3, 159/15)
 describe intermediate states and are superseded by this output.
 
@@ -720,7 +720,7 @@ pnpm -C frontend typecheck: passed
 pnpm -C frontend lint:      passed
 pnpm -C frontend test -- --run: 5 files, 19 tests passed
 pnpm -C frontend build:     1685 modules transformed, build passed
-mingw32-make verify:        exit 0, 181 backend + 19 frontend tests
+mingw32-make verify:        exit 0, 184 backend + 19 frontend tests
 ```
 
 Full export details are in `docs/verification/frontend-sync.md`. No
@@ -792,6 +792,9 @@ preview was confirmed by the owner before export.
   ruff hook to `v0.6.9` while the project locks ruff `0.17.6`; the two
   versions format asserts differently, so every commit failed the hook.
   Aligned in `0b9207c`.
+- **Fixed while running the live browser UI:** the frontend on port 3000
+  received `NETWORK_ERROR` for `/api/permissions` because the API had no CORS
+  middleware. `4c18a3b` adds credentialed CORS for the configured dev origins.
 - **Fixed while configuring the owner environment:** the real GitHub API
   returns `expires_at` as an ISO 8601 string, which broke the installation
   repository listing. `43abd77` parses both numeric and ISO timestamps.
@@ -824,5 +827,6 @@ preview was confirmed by the owner before export.
 - `8d49cea` `fix(auth): validate OAuth expiry metadata strictly`
 - `2bfe532` `fix(auth): resolve setup state by user and browser nonce`
 - `06d793b` `feat(frontend): wire secure installation setup into existing screens`
+- `4c18a3b` `fix(api): allow frontend origins to call API with cookies`
 
 Phase 3 has not been started.

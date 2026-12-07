@@ -52,7 +52,7 @@ only. No backend or repository-root file was replaced.
 - `pnpm -C frontend test -- --run`: passed — 5 files, 19 tests after the
   secure setup integration
 - `pnpm -C frontend build`: passed — 1685 modules, `dist/` generated
-- `mingw32-make verify`: exit 0 — 181 backend tests, 19 frontend tests after
+- `mingw32-make verify`: exit 0 — 184 backend tests, 19 frontend tests after
   the Phase 2 security and integration corrections, OpenAPI contract match,
   Docker Compose config valid
 
