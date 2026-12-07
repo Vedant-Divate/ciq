@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import FastAPI, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from ciq import __version__
@@ -45,6 +46,16 @@ def create_app(
     app = FastAPI(title=settings.app_name, version=__version__)
 
     register_error_handlers(app)
+
+    origins = [origin.strip() for origin in settings.allowed_origins.split(",") if origin.strip()]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+            allow_headers=["Accept", "Content-Type"],
+        )
 
     app.include_router(auth.router)
     app.include_router(workspaces.router)

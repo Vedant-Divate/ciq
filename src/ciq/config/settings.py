@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     env: str = "development"
     public_url: str = "http://localhost:8000"
     frontend_url: str = "http://localhost:5173"
+    #: Comma-separated browser origins allowed to call the API with cookies.
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     database_url: str = Field(default="postgresql+psycopg://ciq:ciq-local-only@localhost:55432/ciq")
     redis_url: str = "redis://localhost:6379/0"
