@@ -88,6 +88,39 @@ def _parse_expires_at(value: Any) -> int:
     return 0
 
 
+def validate_token_expiries(
+    payload: dict[str, Any],
+    *,
+    require: bool,
+) -> tuple[int | None, int | None]:
+    """Validate OAuth expiry metadata without exposing token values.
+
+    A response containing a refresh token (or any expiry metadata) must carry
+    both positive integer lifetimes. A genuinely non-expiring legacy response
+    with neither a refresh token nor expiry metadata returns ``(None, None)``.
+    """
+
+    def positive(field: str) -> int:
+        value = payload.get(field)
+        if value is None or isinstance(value, bool):
+            raise GitHubClientError(f"Token response has invalid {field}")
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError) as exc:
+            raise GitHubClientError(f"Token response has invalid {field}") from exc
+        if seconds <= 0:
+            raise GitHubClientError(f"Token response has invalid {field}")
+        return seconds
+
+    has_refresh = bool(payload.get("refresh_token"))
+    has_expiry = any(
+        payload.get(field) is not None for field in ("expires_in", "refresh_token_expires_in")
+    )
+    if require or has_refresh or has_expiry:
+        return positive("expires_in"), positive("refresh_token_expires_in")
+    return None, None
+
+
 def _raise_for_status(response: httpx.Response, context: str) -> None:
     """Map a GitHub HTTP response onto the CIQ client error hierarchy."""
 
@@ -334,6 +367,8 @@ class GitHubClient:
             },
             headers={"Accept": "application/json"},
         )
+        if response.status_code == 429:
+            raise GitHubRateLimited("Token exchange: rate limited (429)")
         if response.status_code >= 500:
             raise GitHubTransientError(
                 f"Token exchange: GitHub server error ({response.status_code})"
@@ -348,6 +383,7 @@ class GitHubClient:
             raise GitHubClientError(f"GitHub authorization error: {description}")
         if not payload.get("access_token"):
             raise GitHubClientError("Token exchange response did not contain an access token")
+        validate_token_expiries(payload, require=False)
         return payload
 
     def refresh_user_token(self, refresh_token: str) -> dict[str, Any]:
@@ -373,6 +409,8 @@ class GitHubClient:
             },
             headers={"Accept": "application/json"},
         )
+        if response.status_code == 429:
+            raise GitHubRateLimited("Token refresh: rate limited (429)")
         if response.status_code >= 500:
             raise GitHubTransientError(
                 f"Token refresh: GitHub server error ({response.status_code})"
@@ -389,12 +427,7 @@ class GitHubClient:
             raise GitHubClientError(f"GitHub token refresh rejected: {payload['error']}")
         if not payload.get("access_token") or not payload.get("refresh_token"):
             raise GitHubClientError("Token refresh did not rotate both tokens")
-        for field in ("expires_in", "refresh_token_expires_in"):
-            if field in payload and payload[field] is not None:
-                try:
-                    int(payload[field])
-                except (TypeError, ValueError) as exc:
-                    raise GitHubClientError(f"Token refresh has invalid {field}") from exc
+        validate_token_expiries(payload, require=True)
         return payload
 
     def close(self) -> None:

@@ -27,7 +27,9 @@ from ciq.config import get_settings
 from ciq.integrations.github.client import (
     GitHubClient,
     GitHubClientError,
+    GitHubRateLimited,
     GitHubTransientError,
+    validate_token_expiries,
 )
 from ciq.persistence.uow import unit_of_work
 
@@ -194,7 +196,12 @@ class AuthService:
 
         access_token = token_data["access_token"]
         refresh_token = token_data.get("refresh_token")
-        expires_in = token_data.get("expires_in")
+        try:
+            expires_in, refresh_token_expires_in = validate_token_expiries(
+                token_data, require=False
+            )
+        except GitHubClientError as exc:
+            raise AuthError(str(exc), 400, "GITHUB_TOKEN_EXCHANGE_FAILED") from exc
 
         user_client = self._github_client.user_client(access_token)
         try:
@@ -209,9 +216,7 @@ class AuthService:
         github_avatar = github_user.get("avatar_url")
 
         expires_at = _expires_at_from_seconds(expires_in)
-        refresh_token_expires_at = _expires_at_from_seconds(
-            token_data.get("refresh_token_expires_in")
-        )
+        refresh_token_expires_at = _expires_at_from_seconds(refresh_token_expires_in)
 
         encrypted_access = encrypt(access_token)
         encrypted_refresh = encrypt(refresh_token) if refresh_token else None
@@ -306,8 +311,17 @@ class AuthService:
                     "NEEDS_REAUTH",
                 )
 
+            encrypted_refresh = token.refresh_token_encrypted
             expires_at = token.expires_at
             if expires_at is None:
+                # A refresh token without expiry metadata is an incomplete
+                # row, not a legacy non-expiring token.
+                if encrypted_refresh:
+                    raise AuthError(
+                        "GitHub authorization has incomplete expiry metadata; sign in again",
+                        401,
+                        "NEEDS_REAUTH",
+                    )
                 # Legacy non-expiring token: no expiry metadata to refresh on.
                 try:
                     return decrypt(token.access_token_encrypted)
@@ -329,7 +343,6 @@ class AuthService:
                         "NEEDS_REAUTH",
                     ) from exc
 
-            encrypted_refresh = token.refresh_token_encrypted
             refresh_expires_at = token.refresh_token_expires_at
             if refresh_expires_at is not None and refresh_expires_at.tzinfo is None:
                 refresh_expires_at = refresh_expires_at.replace(tzinfo=UTC)
@@ -352,6 +365,12 @@ class AuthService:
 
             try:
                 payload = self._github_client.refresh_user_token(refresh_token)
+            except GitHubRateLimited as exc:
+                raise AuthError(
+                    "GitHub rate limited the refresh; try again shortly",
+                    503,
+                    "GITHUB_RATE_LIMITED",
+                ) from exc
             except GitHubTransientError as exc:
                 raise AuthError(
                     "GitHub is temporarily unavailable; try again shortly",
