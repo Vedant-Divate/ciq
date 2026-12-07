@@ -50,6 +50,23 @@ only the App id.
    different access level, is rejected with `PERMISSIONS_INSUFFICIENT` and
    the exact missing entries — no workspace is created or activated.
 
+## GitHub App Setup URL configuration
+
+The GitHub App's configured **Setup URL must be exactly**:
+
+```text
+{CIQ_PUBLIC_URL}/api/installations/setup/callback
+```
+
+For local development with the committed example settings this is
+`http://localhost:8000/api/installations/setup/callback` (or the matching
+`127.0.0.1` form if that is the registered callback host). The browser start
+flow and the Setup URL must use the same host so the `ciq_setup` cookie is
+sent back. This is a GitHub App settings change and must be made by the owner;
+`GET /app` does not expose the configured Setup URL, so CIQ cannot verify it
+programmatically. Until the owner confirms it, the live setup callback is an
+outstanding manual verification item.
+
 ## Consequences
 
 - The setup callback's `installation_id` is never trusted by itself.

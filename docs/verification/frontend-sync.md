@@ -49,8 +49,14 @@ only. No backend or repository-root file was replaced.
 
 - `pnpm -C frontend typecheck`: passed (`tsc --noEmit`)
 - `pnpm -C frontend lint`: passed (`oxlint src`)
-- `pnpm -C frontend test -- --run`: passed — 4 files, 15 tests
+- `pnpm -C frontend test -- --run`: passed — 5 files, 19 tests after the
+  secure setup integration
 - `pnpm -C frontend build`: passed — 1685 modules, `dist/` generated
-- `mingw32-make verify`: exit 0 — 159 backend tests, 15 frontend tests after
-  the Phase 2 security corrections, OpenAPI contract match, Docker Compose
-  config valid
+- `mingw32-make verify`: exit 0 — 181 backend tests, 19 frontend tests after
+  the Phase 2 security and integration corrections, OpenAPI contract match,
+  Docker Compose config valid
+
+The AI Studio export itself was not regenerated. The secure setup CTA, the
+member-vs-admin distinction and the post-callback `/api/me` reload were wired
+into the existing exported screens in place (`InstallPage.tsx`,
+`OnboardingPage.tsx`, `phase2*.ts`).

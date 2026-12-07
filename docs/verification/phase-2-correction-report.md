@@ -161,14 +161,14 @@ matrix, refresh/rotation and keyring tests.
 ```text
 $ mingw32-make verify
 All checks passed!                         # ruff check
-86 files already formatted                 # ruff format --check
+87 files already formatted                 # ruff format --check
 Success: no issues found in 4 source files # mypy (domain, diagnosis)
-159 passed, 7 warnings in 6.21s             # pytest
+181 passed, 7 warnings in 7.51s             # pytest
 OpenAPI contract matches docs/contracts/openapi-v1.json
 docker compose config --quiet
 pnpm -C frontend typecheck  -> passed
 pnpm -C frontend lint       -> passed
-pnpm -C frontend test -- --run -> 4 files, 15 tests passed
+pnpm -C frontend test -- --run -> 5 files, 19 tests passed
 pnpm -C frontend build      -> 1685 modules, built
 exit 0
 ```
@@ -209,10 +209,18 @@ reconciled, live evidence preserved, status pending review),
 | `dd6a6ec` | version-aware encryption keyring |
 | `156358b` | expiring user token refresh |
 | `0380c94` | ADR-0009 and question register |
+| `39f0086` | verification reconciliation |
+| `8d49cea` | strict OAuth expiry validation and 429 handling |
+| `2bfe532` | robust setup-state lookup |
+| `06d793b` | frontend secure setup integration |
 | documentation-only report commit | this report and verification reconciliation |
 
 ## M. Remaining limitations
 
+- The GitHub App Setup URL could not be verified programmatically (`GET /app`
+  does not expose it). The owner must configure it to
+  `{CIQ_PUBLIC_URL}/api/installations/setup/callback` and complete the live
+  browser callback before the end-to-end flow is claimed verified (Q-18).
 - Live setup callback against GitHub was not executed; the flow is verified
   with mocked transport and real PostgreSQL. The owner may repeat it live.
 - GitHub does not document an installation-level user role; admin proof uses
@@ -234,10 +242,16 @@ reconciled, live evidence preserved, status pending review),
 | 3. Required permissions | corrected | E; canonical manifest; 17 tests; live map; commit `a5c886d` |
 | 4. Encryption key versioning | corrected | D; 11 tests; ADR-0008; commit `dd6a6ec` |
 | 5. Verification documentation | corrected | K; final gate output; status pending review |
+| 6. Frontend secure setup integration | corrected | B/F/H; 19 frontend tests; commit `06d793b` |
+| 7. Strict expiry metadata | corrected | E; validation tests; commit `8d49cea` |
+| 8. Rate-limit handling | corrected | F; 429 regression test; commit `8d49cea` |
+| 9. Setup-state lookup | corrected | G; multi-state test; commit `2bfe532` |
+| 10. Live Setup URL / callback | **outstanding owner action** | Q-18; ADR-0009; no fabricated evidence |
 
 ## O. Final recommendation
 
-**READY FOR INDEPENDENT REVIEW.** All four technical findings and the
-documentation inconsistency are corrected and the full gate passes. The coding
-agent does not approve its own implementation; the Technical Lead decision is
-awaited. Phase 3 remains not authorized and not started.
+**CHANGES REQUIRED** until the owner configures the GitHub App Setup URL and
+completes the live browser callback; all code-level corrections are implemented
+and the full gate passes. The coding agent does not approve its own
+implementation; the Technical Lead decision is awaited. Phase 3 remains not
+authorized and not started.

@@ -1,16 +1,20 @@
 # Phase 2 verification — GitHub identity, App installation, and repository selection
 
-Date: 2026-12-02 (live GitHub verification, frontend sync and security
-correction: 2026-12-03)
-Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
+Date: 2026-12-02 (live GitHub verification and frontend sync: 2026-12-03;
+end-to-end integration correction: 2026-12-07)
+Status: **CHANGES REQUIRED — pending owner's live setup verification and
+technical-lead approval.**
 The GitHub identity, installation verification, workspace provisioning,
 repository selection, monitoring toggle, disconnect and installation lifecycle
 paths are verified against a real PostgreSQL database and the owner's real
 GitHub App credentials. The sign-in, install, onboarding and repository
 selection screens were generated in Google AI Studio and synced into
-`frontend/` (`docs/verification/frontend-sync.md`). The four review findings
-(admin authority, token refresh, permission validation and key rotation) are
-corrected. No approval is claimed by the coding agent.
+`frontend/` (`docs/verification/frontend-sync.md`). The earlier review findings
+(admin authority, token refresh, permission validation, key rotation) and the
+integration fixes (frontend setup CTA, strict expiry validation, rate-limit
+handling and robust setup lookup) are implemented and tested. The live GitHub
+Setup URL callback has **not** been verified by the owner; that manual step is
+outstanding (Q-18). No approval is claimed by the coding agent.
 
 No Phase 3 work was started: no workflow_run ingestion, no queue, no log
 pipeline, no diagnosis, no write operations against GitHub.
@@ -142,14 +146,14 @@ Full details are in `docs/verification/frontend-sync.md`.
 uv run ruff check .
 All checks passed!
 uv run ruff format --check .
-86 files already formatted
+87 files already formatted
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
 ........................................................................ [ 45%]
 ........................................................................ [ 90%]
 ...............                                                          [100%]
-159 passed, 7 warnings in 6.21s
+181 passed, 7 warnings in 7.51s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -160,25 +164,30 @@ $ oxlint src
 pnpm -C frontend test -- --run
 $ vitest run "--" "--run"
 
- Test Files  4 passed (4)
-      Tests  15 passed (15)
+ Test Files  5 passed (5)
+      Tests  19 passed (19)
 pnpm -C frontend build
 $ vite build
 ✓ 1685 modules transformed.
 ✓ built in 332ms
 ```
 
-These are the counts from the final run after all four security corrections:
-159 backend tests and 15 frontend tests across 4 frontend test files. Earlier
-numbers in this document (118/13/3) describe intermediate states and are
-superseded by this output.
+These are the counts from the final run after the security and end-to-end
+integration corrections: 181 backend tests and 19 frontend tests across 5
+frontend test files. Earlier numbers in this document (118/13/3, 159/15)
+describe intermediate states and are superseded by this output.
 
 The seven warnings are the known ones: the tracked `StarletteDeprecationWarning`
 (Q-09) and the `SAWarning: transaction already deassociated` notices emitted by
 the Phase 1 foreign-key tests. `make verify` was run against the staged state
 of every commit in this phase, not only against the final tree.
 
-### Phase 2 focused test run (final, after the security corrections)
+### Phase 2 focused test run (after the security corrections)
+
+The following focused suites were re-run after the integration corrections:
+`tests/unit/test_token_expiry_validation.py`, `tests/unit/test_oauth_state.py`
+and `tests/security/test_installation_authorization.py` — 45 passed in 3.40s.
+The earlier focused run is retained below for traceability.
 
 ```text
 $ uv run pytest tests/unit/test_session.py tests/unit/test_oauth_state.py \
@@ -323,6 +332,13 @@ The transcript below was produced by driving the **real** CIQ application
 (FastAPI routes, services, repositories, PostgreSQL) with a mocked GitHub
 transport, in a disposable `ciq_phase2_evidence` database that was dropped
 after the run. Every credential in the transcript is redacted.
+
+**Historical / pre-correction evidence:** this transcript predates the
+administrator-authority and permission-validation corrections. The mocked
+installation payload shows only three permissions and the plain connect
+response shows `role: admin`; neither describes the current implementation.
+Current behavior is recorded in the live permission map and the security test
+sections below, not in this transcript.
 
 ### Authorization start and callback
 
@@ -692,23 +708,37 @@ exported as a ZIP. The ZIP was inspected, stripped of `bun.lock`, the
 config files were restored from git and all generated API paths were checked
 against `docs/contracts/openapi-v1.json`.
 
+The export was not regenerated. On 2026-12-07 the existing screens were
+updated in place: `InstallPage` now starts installation through
+`GET /api/installations/setup/start` with a plain top-level anchor;
+`OnboardingPage` separates administrator setup from plain member connect and
+reloads `/api/me` after the callback. The callback now redirects to
+`/onboarding?setup=complete`, not the synthetic demo `/app`.
+
 ```text
 pnpm -C frontend typecheck: passed
 pnpm -C frontend lint:      passed
-pnpm -C frontend test -- --run: 4 files, 15 tests passed
+pnpm -C frontend test -- --run: 5 files, 19 tests passed
 pnpm -C frontend build:     1685 modules transformed, build passed
-mingw32-make verify:        exit 0, 159 backend + 15 frontend tests
+mingw32-make verify:        exit 0, 181 backend + 19 frontend tests
 ```
 
 Full export details are in `docs/verification/frontend-sync.md`. No
 screenshots or recording were produced in this environment; the AI Studio
 preview was confirmed by the owner before export.
 
-### Remaining action
+### Remaining actions
 
-Independent technical-lead review and explicit approval of this gate. The
-coding agent does not approve its own implementation. No Phase 3 work has been
-started.
+1. **Owner:** configure the GitHub App Setup URL to
+   `{CIQ_PUBLIC_URL}/api/installations/setup/callback` (same host as the
+   browser start flow), then complete the live sign-in → secure setup →
+   GitHub install → callback → `/api/me` journey and paste redacted evidence
+   here. `GET /app` does not expose the configured Setup URL, so this cannot be
+   verified programmatically (Q-18). No GitHub App settings were changed by
+   the agent.
+2. **Technical Lead:** independent review and explicit approval of this gate.
+   The coding agent does not approve its own implementation. Phase 3 has not
+   started.
 
 ## Security/privacy checks
 
@@ -790,5 +820,9 @@ started.
 - `dd6a6ec` `security(auth): add version-aware encryption keyring`
 - `156358b` `feat(auth): refresh expiring GitHub user tokens`
 - `0380c94` `docs(decisions): record installation admin and permission rules`
+- `39f0086` `docs(verification): reconcile Phase 2 gate after security corrections`
+- `8d49cea` `fix(auth): validate OAuth expiry metadata strictly`
+- `2bfe532` `fix(auth): resolve setup state by user and browser nonce`
+- `06d793b` `feat(frontend): wire secure installation setup into existing screens`
 
 Phase 3 has not been started.
