@@ -222,7 +222,10 @@ reconciled, live evidence preserved, status pending review),
   `{CIQ_PUBLIC_URL}/api/installations/setup/callback` and complete the live
   browser callback before the end-to-end flow is claimed verified (Q-18).
 - Live setup callback against GitHub was not executed; the flow is verified
-  with mocked transport and real PostgreSQL. The owner may repeat it live.
+  in-process with mocked transport and real PostgreSQL against a disposable
+  DB (OAuth callback 302 → session, setup start 302 + `ciq_setup` cookie,
+  setup callback 302 to `/onboarding?setup=complete`, workspace role `admin`,
+  repositories visible, replay rejected). The owner must still repeat it live.
 - GitHub does not document an installation-level user role; admin proof uses
   personal account ownership or repository-level admin flags. Installations
   with mixed admin rights cannot be initialized by CIQ and need an

@@ -727,6 +727,33 @@ Full export details are in `docs/verification/frontend-sync.md`. No
 screenshots or recording were produced in this environment; the AI Studio
 preview was confirmed by the owner before export.
 
+### In-process end-to-end setup verification (mocked GitHub, 2026-12-07)
+
+The full setup path was exercised against the real FastAPI application with a
+mocked GitHub transport and a disposable PostgreSQL database (dropped after
+the run). No live GitHub callback is claimed by this evidence; it proves the
+backend state/cookie/redirect chain and role assignment.
+
+```text
+oauth_callback_status: 302
+me_status: 200
+setup_start_status: 302
+setup_redirect_host: github.com
+setup_redirect_has_state: True
+setup_cookie_set: True
+setup_callback_status: 302
+setup_callback_location: /onboarding?setup=complete
+me_after_status: 200
+workspace_count: 1
+workspace_role: admin
+workspace_id_is_uuid: True
+repositories_status: 200
+repository_count: 1
+replay_status: 400
+replay_code: INVALID_SETUP_STATE
+disposable_db_dropped
+```
+
 ### Remaining actions
 
 1. **Owner:** configure the GitHub App Setup URL to
