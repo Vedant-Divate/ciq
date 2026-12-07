@@ -188,7 +188,9 @@ async def installation_setup_callback(
     except WorkspaceError as exc:
         raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
 
-    response = RedirectResponse("/app", status_code=302)
+    # /app is the synthetic demo workspace shell. The live onboarding page
+    # reloads /api/me and shows the actual connected workspace.
+    response = RedirectResponse("/onboarding?setup=complete", status_code=302)
     response.delete_cookie(SETUP_COOKIE_NAME, path="/")
     return response
 

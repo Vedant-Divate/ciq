@@ -8,6 +8,8 @@ export const PHASE_2_ENDPOINTS = {
   me: '/api/me',
   permissions: '/api/permissions',
   installations: '/api/installations',
+  installationSetupStart: '/api/installations/setup/start',
+  installationSetupCallback: '/api/installations/setup/callback',
   workspaces: '/api/workspaces',
   authGitHubStart: '/api/auth/github/start',
   authGitHubCallback: '/api/auth/github/callback',

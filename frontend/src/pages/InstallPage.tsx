@@ -1,10 +1,11 @@
 import {useCallback, useEffect, useState} from 'react';
 import {Link} from 'react-router-dom';
-import {ArrowRight, ExternalLink, ShieldCheck} from 'lucide-react';
+import {ArrowRight, ShieldCheck} from 'lucide-react';
 import {ApiErrorBanner} from '@/src/components/ApiErrorBanner';
 import {Phase2Layout} from '@/src/components/Phase2Layout';
 import {
   fetchPermissions,
+  getInstallationSetupStartUrl,
   isPhase2ApiConfigured,
   type ApiErrorDetail,
   type PermissionsResponse,
@@ -44,10 +45,9 @@ export function InstallPage() {
     void loadPermissions();
   }, [loadPermissions]);
 
-  const githubInstallUrl =
-    permissions?.app_slug && apiConfigured
-      ? `https://github.com/apps/${encodeURIComponent(permissions.app_slug)}/installations/new`
-      : null;
+  // The backend owns the browser-bound setup state and nonce. A plain anchor
+  // lets the browser follow the 302 to GitHub while keeping the HttpOnly cookie.
+  const setupStartUrl = apiConfigured ? getInstallationSetupStartUrl() : null;
 
   return (
     <Phase2Layout>
@@ -60,10 +60,11 @@ export function InstallPage() {
             Install the CIQ GitHub App on GitHub
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-slate-600">
-            You will install the CIQ GitHub App directly on GitHub for your
-            personal account or organization and choose which repositories CIQ can
-            observe. After installing on GitHub, return to Onboarding to connect
-            the installation to your CIQ workspace.
+            Start the secure setup from CIQ: the backend creates a single-use,
+            browser-bound state and redirects you to GitHub. After you install
+            the CIQ GitHub App and choose repositories, GitHub returns to CIQ,
+            which verifies your authority before granting workspace
+            administrator access.
           </p>
         </div>
 
@@ -102,11 +103,11 @@ export function InstallPage() {
             </div>
             <div>
               <h3 className="text-xs font-semibold text-slate-900">
-                02. Connect in CIQ
+                02. Return through secure callback
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                Open Onboarding to connect your GitHub App installation and create
-                or inspect your CIQ workspace.
+                CIQ verifies the installation, your administrator authority and
+                the required read permissions before creating your workspace.
               </p>
             </div>
             <div>
@@ -190,15 +191,13 @@ export function InstallPage() {
           </Link>
 
           <div className="flex flex-wrap items-center gap-3">
-            {githubInstallUrl ? (
+            {setupStartUrl ? (
               <a
-                href={githubInstallUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-900 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                href={setupStartUrl}
+                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
               >
-                <span>Install GitHub App on GitHub</span>
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                <span>Set up CIQ as administrator</span>
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
               </a>
             ) : !apiConfigured ? (
               <span className="text-xs text-slate-500">

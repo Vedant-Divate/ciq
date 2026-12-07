@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {Link, useNavigate} from 'react-router-dom';
+import {Link, useLocation, useNavigate} from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,6 +16,7 @@ import {
   connectInstallation,
   fetchInstallations,
   fetchMe,
+  getInstallationSetupStartUrl,
   isPhase2ApiConfigured,
   logout,
   type ApiErrorDetail,
@@ -45,7 +46,11 @@ function formatWorkspaceStatus(status: WorkspaceStatus): {
 
 export function OnboardingPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const apiConfigured = isPhase2ApiConfigured();
+  const setupStartUrl = apiConfigured ? getInstallationSetupStartUrl() : null;
+  const setupComplete =
+    new URLSearchParams(location.search).get('setup') === 'complete';
   const demo = useDemoPhase2();
   const installationsSectionRef = useRef<HTMLElement>(null);
 
@@ -119,6 +124,14 @@ export function OnboardingPage() {
     }
     setLoadingInstallations(false);
   }, [apiConfigured]);
+
+  useEffect(() => {
+    if (setupComplete && apiConfigured) {
+      // The setup callback returns here after a full page navigation. Always
+      // reload live /api/me so the actual workspace is displayed.
+      void loadLiveOnboarding();
+    }
+  }, [setupComplete, apiConfigured, loadLiveOnboarding]);
 
   useEffect(() => {
     if (apiConfigured) {
@@ -237,6 +250,17 @@ export function OnboardingPage() {
             error={actionError}
             onDismiss={() => setActionError(null)}
           />
+        )}
+
+        {setupComplete && !loadingMe && (
+          <div
+            role="status"
+            className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+          >
+            <span className="font-semibold">Setup complete.</span> Live workspace
+            data below was reloaded from GET /api/me. Select a workspace's
+            repositories to continue.
+          </div>
         )}
 
         {/* GET /api/me: User & Workspace Summaries */}
@@ -396,7 +420,7 @@ export function OnboardingPage() {
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <p className="text-xs text-slate-500">
-                                {ws.account_type} · {ws.role} · Installation{' '}
+                                {ws.account_type} · Role: {ws.role} · Installation{' '}
                                 <span className="font-mono tabular-nums">
                                   #{ws.installation_id}
                                 </span>
@@ -475,15 +499,27 @@ export function OnboardingPage() {
                 Available GitHub App installations
               </h2>
               <p className="mt-0.5 text-xs text-slate-600">
-                Connect an installation to import its read-only repository list.
+                Use secure setup to become the workspace administrator. Plain
+                connect only adds the installation as a member.
               </p>
             </div>
-            <Link
-              to="/install"
-              className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 rounded-sm"
-            >
-              How installation works
-            </Link>
+            <div className="flex flex-wrap items-center gap-3">
+              {setupStartUrl && (
+                <a
+                  href={setupStartUrl}
+                  className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Start secure setup as administrator</span>
+                </a>
+              )}
+              <Link
+                to="/install"
+                className="text-xs font-medium text-blue-700 hover:text-blue-800 hover:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 rounded-sm"
+              >
+                How installation works
+              </Link>
+            </div>
           </div>
 
           {loadingInstallations ? (
@@ -598,7 +634,7 @@ export function OnboardingPage() {
                           <span>
                             {isConnecting
                               ? 'Connecting…'
-                              : 'Connect installation'}
+                              : 'Connect as member'}
                           </span>
                         </button>
                       )}

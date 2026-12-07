@@ -84,6 +84,14 @@ function resolveApiBaseUrl(rawBaseUrl?: string): {
   }
 }
 
+export function getInstallationSetupStartUrl(baseUrlOverride?: string): string | null {
+  const resolved = resolveApiBaseUrl(baseUrlOverride);
+  if (!resolved.configured || !resolved.normalized) {
+    return null;
+  }
+  return `${resolved.normalized}${PHASE_2_ENDPOINTS.installationSetupStart}`;
+}
+
 export function isPhase2ApiConfigured(baseUrlOverride?: string): boolean {
   const value =
     baseUrlOverride !== undefined

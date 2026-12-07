@@ -53,6 +53,7 @@ export {
   fetchWorkspaceRepositories,
   fetchWorkspaces,
   getGitHubAuthStartUrl,
+  getInstallationSetupStartUrl,
   isPhase2ApiConfigured,
   logout,
   syncWorkspaceRepositories,
