@@ -163,26 +163,30 @@ class InstallationSetupStore:
         user_id: str,
         browser_nonce: str | None,
     ) -> InstallationSetupState | None:
-        """Find a live state by token, or by owner plus browser nonce."""
+        """Find a live state by token, or by user plus browser nonce.
 
-        record: InstallationSetupState | None = None
+        With no ``state`` from GitHub, several setup attempts may be pending
+        for one user. Search all of them for a live record whose browser nonce
+        matches, instead of arbitrarily picking the first one. An explicit
+        (even invalid) state is never silently replaced by another record.
+        """
+
         if state:
-            record = self._states.get(state)
-            if record is not None and record.state != state:
-                return None
+            candidates = [self._states.get(state)]
         else:
-            for candidate in self._states.values():
-                if candidate.user_id == user_id:
-                    record = candidate
-                    break
-        if record is None or record.used or record.user_id != user_id:
-            return None
-        if record.is_expired(self._ttl):
-            self._states.pop(record.state, None)
-            return None
-        if not record.matches_browser_nonce(browser_nonce):
-            return None
-        return record
+            candidates = [
+                candidate for candidate in self._states.values() if candidate.user_id == user_id
+            ]
+
+        for record in candidates:
+            if record is None or record.used or record.user_id != user_id:
+                continue
+            if record.is_expired(self._ttl):
+                self._states.pop(record.state, None)
+                continue
+            if record.matches_browser_nonce(browser_nonce):
+                return record
+        return None
 
     def consume(self, state: str) -> None:
         """Mark a state used, rejecting replay of the same callback."""

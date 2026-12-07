@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from ciq.auth.authorization import OAuthStateStore
+from ciq.auth.authorization import InstallationSetupStore, OAuthStateStore
 from ciq.services.auth import safe_redirect_path
 
 
@@ -50,6 +50,31 @@ def test_state_without_nonce_accepts_any_browser() -> None:
     record = store.consume(state)
     assert record is not None
     assert record.matches_browser_nonce(None) is True
+
+
+def test_setup_lookup_without_state_selects_matching_nonce_not_first_pending() -> None:
+    store = InstallationSetupStore()
+    old_state = store.create(user_id="user-1", browser_nonce="old-nonce")
+    new_state = store.create(user_id="user-1", browser_nonce="current-nonce")
+
+    found = store.get(None, user_id="user-1", browser_nonce="current-nonce")
+
+    assert found is not None
+    assert found.state == new_state
+    assert found.state != old_state
+    assert not found.used
+
+    store.consume(found.state)
+    assert store.get(None, user_id="user-1", browser_nonce="current-nonce") is None
+    assert store.get(old_state, user_id="user-1", browser_nonce="old-nonce") is not None
+
+
+def test_setup_lookup_still_rejects_cross_browser_nonce() -> None:
+    store = InstallationSetupStore()
+    state = store.create(user_id="user-1", browser_nonce="browser-a")
+
+    assert store.get(None, user_id="user-1", browser_nonce="browser-b") is None
+    assert store.get(state, user_id="user-2", browser_nonce="browser-a") is None
 
 
 def test_only_same_origin_relative_redirects_are_accepted() -> None:
