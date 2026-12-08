@@ -766,6 +766,13 @@ CTA are visible in `OnboardingPage`. The role shown is the pre-correction
 workspace owner from earlier evidence; this screenshot does not by itself
 prove the new setup callback path.
 
+The owner then clicked "Start secure setup as administrator": the browser
+left CIQ and reached GitHub's installation confirmation at
+`https://github.com/settings/installations/187882769`, showing a GitHub sudo
+challenge ("Confirm access", signed in as `@Vedant-Divate`). This confirms
+the backend setup start redirect reaches GitHub; the GitHub approval and
+return callback are still in progress.
+
 ### Remaining actions
 
 1. **Owner:** configure the GitHub App Setup URL to
