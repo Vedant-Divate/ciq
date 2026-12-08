@@ -58,6 +58,11 @@ The GitHub App's configured **Setup URL must be exactly**:
 {CIQ_PUBLIC_URL}/api/installations/setup/callback
 ```
 
+For updates to an already-installed App, the GitHub App setting
+**"Redirect on update"** must also be enabled; otherwise GitHub saves the
+installation change but does not call the Setup URL. Owner-controlled setting,
+not changed by the agent.
+
 For local development with the committed example settings this is
 `http://localhost:8000/api/installations/setup/callback` (or the matching
 `127.0.0.1` form if that is the registered callback host). The browser start

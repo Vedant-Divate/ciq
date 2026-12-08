@@ -773,6 +773,14 @@ challenge ("Confirm access", signed in as `@Vedant-Divate`). This confirms
 the backend setup start redirect reaches GitHub; the GitHub approval and
 return callback are still in progress.
 
+The owner then completed GitHub's sudo confirmation and reached the
+installation settings page for `187882769`, which displayed all four approved
+read scopes ("Read access to actions, code, metadata, and pull requests") and
+two selected repositories. Adding a repository and saving did **not** call the
+Setup URL: the App's "Redirect on update" setting was unchecked. This is
+recorded in ADR-0009 and Q-18 as an owner-controlled configuration requirement;
+no App settings were changed by the agent.
+
 ### Remaining actions
 
 1. **Owner:** configure the GitHub App Setup URL to
