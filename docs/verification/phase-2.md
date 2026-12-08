@@ -2,8 +2,9 @@
 
 Date: 2026-12-02 (live GitHub verification and frontend sync: 2026-12-03;
 end-to-end integration correction: 2026-12-07)
-Status: **CHANGES REQUIRED — pending owner's live setup verification and
-technical-lead approval.**
+Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
+The owner's live setup verification is recorded; no further code changes are
+claimed.
 The GitHub identity, installation verification, workspace provisioning,
 repository selection, monitoring toggle, disconnect and installation lifecycle
 paths are verified against a real PostgreSQL database and the owner's real
@@ -781,15 +782,21 @@ Setup URL: the App's "Redirect on update" setting was unchecked. This is
 recorded in ADR-0009 and Q-18 as an owner-controlled configuration requirement;
 no App settings were changed by the agent.
 
+After the owner enabled "Redirect on update" and repeated the setup, the
+live callback succeeded: the browser returned to
+`http://127.0.0.1:3000/onboarding?setup=complete`, the "Setup complete" banner
+was displayed, `/api/me` was reloaded, and the same live signed-in user with
+one workspace was shown. The workspace was correctly **reused**, not
+duplicated. (Opaque UUIDs and redacted values only; no cookie, state or token
+values were recorded.)
+
 ### Remaining actions
 
-1. **Owner:** configure the GitHub App Setup URL to
-   `{CIQ_PUBLIC_URL}/api/installations/setup/callback` (same host as the
-   browser start flow), then complete the live sign-in → secure setup →
-   GitHub install → callback → `/api/me` journey and paste redacted evidence
-   here. `GET /app` does not expose the configured Setup URL, so this cannot be
-   verified programmatically (Q-18). No GitHub App settings were changed by
-   the agent.
+1. **Owner (completed):** the GitHub App Setup URL is configured, "Redirect
+   on update" was enabled, and the live sign-in → secure setup → GitHub
+   install → callback journey was verified (evidence above). Q-18 is resolved
+   by owner observation; `GET /app` still cannot expose the setting
+   programmatically. No GitHub App settings were changed by the agent.
 2. **Technical Lead:** independent review and explicit approval of this gate.
    The coding agent does not approve its own implementation. Phase 3 has not
    started.

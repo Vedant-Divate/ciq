@@ -249,12 +249,11 @@ reconciled, live evidence preserved, status pending review),
 | 7. Strict expiry metadata | corrected | E; validation tests; commit `8d49cea` |
 | 8. Rate-limit handling | corrected | F; 429 regression test; commit `8d49cea` |
 | 9. Setup-state lookup | corrected | G; multi-state test; commit `2bfe532` |
-| 10. Live Setup URL / callback | **outstanding owner action** | Q-18; ADR-0009; no fabricated evidence |
+| 10. Live Setup URL / callback | verified by owner | Q-18 resolved; callback landed on `/onboarding?setup=complete`, workspace reused |
 
 ## O. Final recommendation
 
-**CHANGES REQUIRED** until the owner configures the GitHub App Setup URL and
-completes the live browser callback; all code-level corrections are implemented
-and the full gate passes. The coding agent does not approve its own
-implementation; the Technical Lead decision is awaited. Phase 3 remains not
-authorized and not started.
+**READY FOR INDEPENDENT REVIEW.** All code-level corrections and the owner's
+live browser verification are recorded and the full gate passes. The coding
+agent does not approve its own implementation; the Technical Lead decision is
+awaited. Phase 3 remains not authorized and not started.
