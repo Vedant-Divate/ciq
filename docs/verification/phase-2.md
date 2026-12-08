@@ -153,7 +153,7 @@ uv run pytest -q
 ........................................................................ [ 45%]
 ........................................................................ [ 90%]
 ...............                                                          [100%]
-185 passed, 7 warnings in 13.49s
+186 passed, 7 warnings in 9.67s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -173,7 +173,7 @@ $ vite build
 ```
 
 These are the counts from the final run after the security and end-to-end
-integration, CORS and redirect corrections: 185 backend tests and 19 frontend tests across 5
+integration, CORS and redirect corrections: 186 backend tests and 19 frontend tests across 5
 frontend test files. Earlier numbers in this document (118/13/3, 159/15)
 describe intermediate states and are superseded by this output.
 
@@ -720,7 +720,7 @@ pnpm -C frontend typecheck: passed
 pnpm -C frontend lint:      passed
 pnpm -C frontend test -- --run: 5 files, 19 tests passed
 pnpm -C frontend build:     1685 modules transformed, build passed
-mingw32-make verify:        exit 0, 185 backend + 19 frontend tests
+mingw32-make verify:        exit 0, 186 backend + 19 frontend tests
 ```
 
 Full export details are in `docs/verification/frontend-sync.md`. No
@@ -819,6 +819,9 @@ disposable_db_dropped
   ruff hook to `v0.6.9` while the project locks ruff `0.17.6`; the two
   versions format asserts differently, so every commit failed the hook.
   Aligned in `0b9207c`.
+- **Fixed while running the live browser UI:** the OAuth callback also used a
+  relative `/app` redirect and landed on `127.0.0.1:8000/app` (404) after
+  sign-in. It now redirects to `${CIQ_FRONTEND_URL}/onboarding`.
 - **Fixed while running the live browser UI:** the frontend on port 3000
   received `NETWORK_ERROR` for `/api/permissions` because the API had no CORS
   middleware. `4c18a3b` adds credentialed CORS for the configured dev origins.

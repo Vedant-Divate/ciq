@@ -105,8 +105,12 @@ async def github_auth_callback(
     except AuthError as exc:
         raise ApiError(exc.code, str(exc), exc.status_code) from exc
 
+    # A relative redirect would resolve against the API host (port 8000).
+    # Land on the live frontend onboarding page after sign-in.
+    frontend_base = (settings.frontend_url or "").rstrip("/")
+    target = result.redirect_after_auth or "/onboarding"
     response = RedirectResponse(
-        url=result.redirect_after_auth or "/app",
+        url=f"{frontend_base}{target}" if frontend_base else target,
         status_code=302,
     )
     response.set_cookie(
