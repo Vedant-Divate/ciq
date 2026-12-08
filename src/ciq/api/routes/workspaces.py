@@ -175,6 +175,7 @@ async def installation_setup_callback(
     repository-level administrator rights.
     """
 
+    settings = get_settings()
     access_token = _access_token(auth_service, session)
     try:
         workspace_service.initialize_from_setup(
@@ -188,9 +189,11 @@ async def installation_setup_callback(
     except WorkspaceError as exc:
         raise ApiError(exc.code, str(exc), exc.status_code, exc.details) from exc
 
-    # /app is the synthetic demo workspace shell. The live onboarding page
-    # reloads /api/me and shows the actual connected workspace.
-    response = RedirectResponse("/onboarding?setup=complete", status_code=302)
+    # A relative redirect would resolve against the API host (port 8000),
+    # not the frontend dev server. Use the configured frontend origin so the
+    # browser lands on the live onboarding page that reloads /api/me.
+    frontend_url = (settings.frontend_url or "/onboarding").rstrip("/")
+    response = RedirectResponse(f"{frontend_url}/onboarding?setup=complete", status_code=302)
     response.delete_cookie(SETUP_COOKIE_NAME, path="/")
     return response
 

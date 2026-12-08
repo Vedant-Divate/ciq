@@ -163,7 +163,7 @@ $ mingw32-make verify
 All checks passed!                         # ruff check
 87 files already formatted                 # ruff format --check
 Success: no issues found in 4 source files # mypy (domain, diagnosis)
-184 passed, 7 warnings in 26.01s            # pytest
+185 passed, 7 warnings in 13.49s            # pytest
 OpenAPI contract matches docs/contracts/openapi-v1.json
 docker compose config --quiet
 pnpm -C frontend typecheck  -> passed

@@ -153,7 +153,7 @@ uv run pytest -q
 ........................................................................ [ 45%]
 ........................................................................ [ 90%]
 ...............                                                          [100%]
-184 passed, 7 warnings in 26.01s
+185 passed, 7 warnings in 13.49s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -173,7 +173,7 @@ $ vite build
 ```
 
 These are the counts from the final run after the security and end-to-end
-integration and CORS corrections: 184 backend tests and 19 frontend tests across 5
+integration, CORS and redirect corrections: 185 backend tests and 19 frontend tests across 5
 frontend test files. Earlier numbers in this document (118/13/3, 159/15)
 describe intermediate states and are superseded by this output.
 
@@ -720,7 +720,7 @@ pnpm -C frontend typecheck: passed
 pnpm -C frontend lint:      passed
 pnpm -C frontend test -- --run: 5 files, 19 tests passed
 pnpm -C frontend build:     1685 modules transformed, build passed
-mingw32-make verify:        exit 0, 184 backend + 19 frontend tests
+mingw32-make verify:        exit 0, 185 backend + 19 frontend tests
 ```
 
 Full export details are in `docs/verification/frontend-sync.md`. No
@@ -742,7 +742,7 @@ setup_redirect_host: github.com
 setup_redirect_has_state: True
 setup_cookie_set: True
 setup_callback_status: 302
-setup_callback_location: /onboarding?setup=complete
+setup_callback_location: http://127.0.0.1:3000/onboarding?setup=complete
 me_after_status: 200
 workspace_count: 1
 workspace_role: admin
@@ -855,5 +855,8 @@ disposable_db_dropped
 - `2bfe532` `fix(auth): resolve setup state by user and browser nonce`
 - `06d793b` `feat(frontend): wire secure installation setup into existing screens`
 - `4c18a3b` `fix(api): allow frontend origins to call API with cookies`
+- `7e1f245` `docs(verification): record CORS fix and final counts`
+- `f30b2f7` `docs(verification): record in-process setup flow verification`
+- `fix(api): redirect setup callback to configured frontend origin` (this correction)
 
 Phase 3 has not been started.
