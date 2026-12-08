@@ -754,6 +754,18 @@ replay_code: INVALID_SETUP_STATE
 disposable_db_dropped
 ```
 
+### Live browser verification, partial (owner, 2026-12-08)
+
+The owner confirmed by screenshot that after GitHub sign-in the browser lands
+on `http://127.0.0.1:3000/onboarding` (frontend origin, not the API), that
+`/api/me` shows the real signed-in GitHub user and one workspace with
+`Role: admin`, and that `GET /api/installations` lists all four read scopes
+(`actions:read`, `contents:read`, `metadata:read`, `pull_requests:read`).
+The "Start secure setup as administrator" CTA and the "Connect as member"
+CTA are visible in `OnboardingPage`. The role shown is the pre-correction
+workspace owner from earlier evidence; this screenshot does not by itself
+prove the new setup callback path.
+
 ### Remaining actions
 
 1. **Owner:** configure the GitHub App Setup URL to
