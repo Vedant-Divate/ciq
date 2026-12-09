@@ -24,6 +24,7 @@ from ciq.persistence.repositories import (
     DiagnosisRepository,
     EvidenceChunkRepository,
     FailureFingerprintRepository,
+    IngestionOutboxRepository,
     RepositoryRepository,
     RetentionStateRepository,
     UserRepository,
@@ -49,6 +50,7 @@ class UnitOfWork:
         self.workspace_members = WorkspaceMemberRepository(session)
         self.repositories = RepositoryRepository(session)
         self.webhook_deliveries = WebhookDeliveryRepository(session)
+        self.ingestion_outbox = IngestionOutboxRepository(session)
         self.workflow_runs = WorkflowRunRepository(session)
         self.workflow_jobs = WorkflowJobRepository(session)
         self.workflow_steps = WorkflowStepRepository(session)

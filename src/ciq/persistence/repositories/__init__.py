@@ -8,10 +8,12 @@ in callers.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ciq.persistence.models import (
@@ -21,6 +23,7 @@ from ciq.persistence.models import (
     DiagnosisFeedback,
     EvidenceChunk,
     FailureFingerprint,
+    IngestionOutbox,
     Repository,
     RetentionStateModel,
     User,
@@ -309,10 +312,36 @@ class RepositoryRepository:
         )
         return self._session.execute(stmt).scalar_one_or_none()
 
+    def get_by_id_for_update(self, *, workspace_id: UUID, repository_id: UUID) -> Repository | None:
+        """Lock one scoped repository row to serialize webhook receipts."""
+
+        stmt = (
+            select(Repository)
+            .where(
+                Repository.id == repository_id,
+                Repository.workspace_id == workspace_id,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
     def get_by_github_id(self, *, workspace_id: UUID, github_repo_id: int) -> Repository | None:
         stmt = select(Repository).where(
             Repository.workspace_id == workspace_id,
             Repository.github_repo_id == github_repo_id,
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_github_id_for_update(
+        self, *, workspace_id: UUID, github_repo_id: int
+    ) -> Repository | None:
+        stmt = (
+            select(Repository)
+            .where(
+                Repository.workspace_id == workspace_id,
+                Repository.github_repo_id == github_repo_id,
+            )
+            .with_for_update()
         )
         return self._session.execute(stmt).scalar_one_or_none()
 
@@ -454,6 +483,95 @@ class WebhookDeliveryRepository:
         )
         return self._session.execute(stmt).scalar_one_or_none()
 
+    def get_by_delivery_id_any(self, delivery_id: str) -> WebhookDelivery | None:
+        """Return a delivery for internal dedup only.
+
+        Deduplication is globally unique in GitHub, so this lookup is used
+        before tenant routing to decide whether work already exists. Callers
+        must not expose this row through a tenant-scoped API.
+        """
+
+        stmt = select(WebhookDelivery).where(WebhookDelivery.delivery_id == delivery_id)
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_for_update(
+        self, *, workspace_id: UUID, delivery_pk: UUID
+    ) -> WebhookDelivery | None:
+        stmt = (
+            select(WebhookDelivery)
+            .where(
+                WebhookDelivery.id == delivery_pk,
+                WebhookDelivery.workspace_id == workspace_id,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def create_if_absent(
+        self,
+        *,
+        workspace_id: UUID,
+        delivery_id: str,
+        repository_id: UUID | None,
+        event_name: str,
+        action: str,
+        payload_sha256: str,
+        status: str = "received",
+        error_code: str | None = None,
+        received_at=None,
+    ) -> tuple[WebhookDelivery, bool]:
+        """Insert a delivery without raising on a concurrent duplicate."""
+
+        from ciq.domain.types import now_utc
+
+        inserted_id = self._session.execute(
+            insert(WebhookDelivery)
+            .values(
+                id=uuid.uuid4(),
+                delivery_id=delivery_id,
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                event_name=event_name,
+                action=action,
+                payload_sha256=payload_sha256,
+                status=status,
+                processed_at=None,
+                received_at=received_at or now_utc(),
+                error_code=error_code,
+            )
+            .on_conflict_do_nothing(index_elements=["delivery_id"])
+            .returning(WebhookDelivery.id)
+        ).scalar_one_or_none()
+        if inserted_id is None:
+            existing = self.get_by_delivery_id_any(delivery_id)
+            if existing is None:  # pragma: no cover - constraint race guard
+                raise RuntimeError("Webhook delivery insert conflicted without a row")
+            return existing, False
+        row = self._session.get(WebhookDelivery, inserted_id)
+        if row is None:  # pragma: no cover - same transaction guard
+            raise RuntimeError("Inserted webhook delivery could not be reloaded")
+        return row, True
+
+    def update_status(
+        self,
+        delivery: WebhookDelivery,
+        *,
+        status: str,
+        error_code: str | None = None,
+        processed_at=None,
+    ) -> WebhookDelivery:
+        from ciq.domain.types import now_utc
+
+        delivery.status = status
+        delivery.error_code = error_code
+        if processed_at is not None:
+            delivery.processed_at = processed_at
+        elif status in {"processed", "dead_letter"}:
+            delivery.processed_at = now_utc()
+        self._session.add(delivery)
+        self._session.flush()
+        return delivery
+
     def create(
         self,
         *,
@@ -505,6 +623,85 @@ class WorkflowRunRepository:
             WorkflowRun.run_attempt == run_attempt,
         )
         return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_for_update(self, *, workspace_id: UUID, run_id: UUID) -> WorkflowRun | None:
+        stmt = (
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.workspace_id == workspace_id,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def create_if_absent(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID,
+        github_run_id: int,
+        run_attempt: int,
+        workflow_id: int,
+        workflow_name: str,
+        event: str,
+        branch: str,
+        head_sha: str,
+        base_sha: str | None,
+        status: str,
+        conclusion: str | None,
+        created_at_github,
+        updated_at_github,
+        html_url: str,
+        ingestion_status: str,
+    ) -> tuple[WorkflowRun, bool]:
+        """Insert one run attempt without raising on a concurrent duplicate."""
+
+        inserted_id = self._session.execute(
+            insert(WorkflowRun)
+            .values(
+                id=uuid.uuid4(),
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                github_run_id=github_run_id,
+                run_attempt=run_attempt,
+                workflow_id=workflow_id,
+                workflow_name=workflow_name,
+                event=event,
+                branch=branch,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                status=status,
+                conclusion=conclusion,
+                created_at_github=created_at_github,
+                updated_at_github=updated_at_github,
+                html_url=html_url,
+                ingestion_status=ingestion_status,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["repository_id", "github_run_id", "run_attempt"]
+            )
+            .returning(WorkflowRun.id)
+        ).scalar_one_or_none()
+        if inserted_id is None:
+            existing = self.get_by_github_run(
+                workspace_id=workspace_id,
+                github_run_id=github_run_id,
+                run_attempt=run_attempt,
+            )
+            if existing is None:  # pragma: no cover - constraint race guard
+                raise RuntimeError("Workflow run insert conflicted without a row")
+            return existing, False
+        row = self._session.get(WorkflowRun, inserted_id)
+        if row is None:  # pragma: no cover - same transaction guard
+            raise RuntimeError("Inserted workflow run could not be reloaded")
+        return row, True
+
+    def update_ingestion_status(self, run: WorkflowRun, ingestion_status: str) -> WorkflowRun:
+        run.ingestion_status = ingestion_status
+        self._session.add(run)
+        self._session.flush()
+        return run
 
     def create(
         self,
@@ -563,6 +760,163 @@ class WorkflowRunRepository:
             .offset(offset)
         )
         return list(self._session.execute(stmt).scalars())
+
+
+class IngestionOutboxRepository:
+    """Durable dispatch-intent rows for accepted workflow runs."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def create_if_absent(
+        self,
+        *,
+        workspace_id: UUID,
+        repository_id: UUID,
+        workflow_run_id: UUID,
+        webhook_delivery_id: UUID,
+    ) -> tuple[IngestionOutbox, bool]:
+        inserted_id = self._session.execute(
+            insert(IngestionOutbox)
+            .values(
+                id=uuid.uuid4(),
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                workflow_run_id=workflow_run_id,
+                webhook_delivery_id=webhook_delivery_id,
+                status="pending",
+                job_id=None,
+                dispatch_attempts=0,
+                processing_attempts=0,
+                last_error_code=None,
+                next_attempt_at=None,
+            )
+            .on_conflict_do_nothing(index_elements=["workflow_run_id"])
+            .returning(IngestionOutbox.id)
+        ).scalar_one_or_none()
+        if inserted_id is None:
+            existing = self.get_by_workflow_run_id(
+                workspace_id=workspace_id, workflow_run_id=workflow_run_id
+            )
+            if existing is None:  # pragma: no cover - constraint race guard
+                raise RuntimeError("Outbox insert conflicted without a row")
+            return existing, False
+        row = self._session.get(IngestionOutbox, inserted_id)
+        if row is None:  # pragma: no cover - same transaction guard
+            raise RuntimeError("Inserted outbox row could not be reloaded")
+        return row, True
+
+    def get_by_workflow_run_id(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> IngestionOutbox | None:
+        stmt = select(IngestionOutbox).where(
+            IngestionOutbox.workflow_run_id == workflow_run_id,
+            IngestionOutbox.workspace_id == workspace_id,
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_webhook_delivery_id(
+        self, *, workspace_id: UUID, webhook_delivery_id: UUID
+    ) -> IngestionOutbox | None:
+        stmt = select(IngestionOutbox).where(
+            IngestionOutbox.webhook_delivery_id == webhook_delivery_id,
+            IngestionOutbox.workspace_id == workspace_id,
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_for_update(
+        self, *, workspace_id: UUID, outbox_id: UUID
+    ) -> IngestionOutbox | None:
+        stmt = (
+            select(IngestionOutbox)
+            .where(
+                IngestionOutbox.id == outbox_id,
+                IngestionOutbox.workspace_id == workspace_id,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def get_by_workflow_run_for_update(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> IngestionOutbox | None:
+        stmt = (
+            select(IngestionOutbox)
+            .where(
+                IngestionOutbox.workflow_run_id == workflow_run_id,
+                IngestionOutbox.workspace_id == workspace_id,
+            )
+            .with_for_update()
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
+
+    def list_pending(self, *, now, limit: int = 50) -> list[IngestionOutbox]:
+        stmt = (
+            select(IngestionOutbox)
+            .where(
+                IngestionOutbox.status == "pending",
+                (IngestionOutbox.next_attempt_at.is_(None))
+                | (IngestionOutbox.next_attempt_at <= now),
+            )
+            .order_by(IngestionOutbox.created_at, IngestionOutbox.id)
+            .limit(limit)
+        )
+        return list(self._session.execute(stmt).scalars())
+
+    def mark_queued(self, row: IngestionOutbox, *, job_id: str, attempts: int) -> IngestionOutbox:
+        from ciq.domain.types import now_utc
+
+        row.status = "queued"
+        row.job_id = job_id
+        row.dispatch_attempts = attempts
+        row.last_error_code = None
+        row.next_attempt_at = None
+        row.updated_at = now_utc()
+        self._session.add(row)
+        self._session.flush()
+        return row
+
+    def mark_dispatch_failed(
+        self,
+        row: IngestionOutbox,
+        *,
+        attempts: int,
+        error_code: str,
+        next_attempt_at=None,
+        dead_letter: bool = False,
+    ) -> IngestionOutbox:
+        from ciq.domain.types import now_utc
+
+        row.status = "dead_letter" if dead_letter else "pending"
+        row.dispatch_attempts = attempts
+        row.last_error_code = error_code
+        row.next_attempt_at = None if dead_letter else next_attempt_at
+        row.updated_at = now_utc()
+        self._session.add(row)
+        self._session.flush()
+        return row
+
+    def record_processing_attempt(self, row: IngestionOutbox) -> IngestionOutbox:
+        from ciq.domain.types import now_utc
+
+        row.processing_attempts += 1
+        row.updated_at = now_utc()
+        self._session.add(row)
+        self._session.flush()
+        return row
+
+    def mark_dead_letter(
+        self, row: IngestionOutbox, *, error_code: str = "WORKER_FAILED"
+    ) -> IngestionOutbox:
+        from ciq.domain.types import now_utc
+
+        row.status = "dead_letter"
+        row.last_error_code = error_code
+        row.next_attempt_at = None
+        row.updated_at = now_utc()
+        self._session.add(row)
+        self._session.flush()
+        return row
 
 
 class WorkflowJobRepository:

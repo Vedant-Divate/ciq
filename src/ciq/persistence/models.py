@@ -316,6 +316,58 @@ class WorkflowRun(Base):
     )
 
 
+class IngestionOutbox(Base):
+    """Durable dispatch intent for one accepted workflow-run ingestion job.
+
+    The row is committed in the same PostgreSQL transaction as the webhook
+    delivery and workflow run. A separate dispatcher copies it to Redis/RQ;
+    until that succeeds the row stays ``pending`` and recoverable.
+    """
+
+    __tablename__ = "ingestion_outbox"
+
+    id: Mapped[UUIDPK]
+    workspace_id: Mapped[UUIDFK]
+    repository_id: Mapped[UUIDFK]
+    workflow_run_id: Mapped[UUIDFK]
+    webhook_delivery_id: Mapped[UUIDFK]
+    status: Mapped[Str255] = mapped_column(String(255), default="pending", nullable=False)
+    job_id: Mapped[OptionalStr]
+    dispatch_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processing_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error_code: Mapped[OptionalStr]
+    next_attempt_at: Mapped[NullableUtcDateTime]
+    created_at: Mapped[UtcDateTime]
+    updated_at: Mapped[UtcDateTime]
+
+    __table_args__ = (
+        ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(["repository_id"], ["repositories.id"], ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["repository_id", "workspace_id"],
+            ["repositories.id", "repositories.workspace_id"],
+            name="fk_ingestion_outbox_repo_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_run_id", "workspace_id"],
+            ["workflow_runs.id", "workflow_runs.workspace_id"],
+            name="fk_ingestion_outbox_run_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["webhook_delivery_id", "workspace_id"],
+            ["webhook_deliveries.id", "webhook_deliveries.workspace_id"],
+            name="fk_ingestion_outbox_delivery_workspace",
+            ondelete="CASCADE",
+        ),
+        Index("ix_ingestion_outbox_workflow_run_id", "workflow_run_id", unique=True),
+        Index("ix_ingestion_outbox_webhook_delivery_id", "webhook_delivery_id", unique=True),
+        Index("ix_ingestion_outbox_status_next_attempt", "status", "next_attempt_at"),
+        Index("ix_ingestion_outbox_workspace_id", "workspace_id"),
+    )
+
+
 class WorkflowJob(Base):
     """Job inside a workflow run."""
 
