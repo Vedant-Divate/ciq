@@ -10,6 +10,7 @@ import copy
 import hashlib
 import hmac
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -157,8 +158,11 @@ def test_valid_signed_completed_event_is_accepted_and_queued(
     workspace_id, repository_id = _seed_workspace(session)
     session.close()
 
+    started = time.perf_counter()
     response = _post(client, _payload())
+    elapsed = time.perf_counter() - started
 
+    assert elapsed < 10
     assert response.status_code == 202
     body = response.json()
     assert body["status"] == "queued"
