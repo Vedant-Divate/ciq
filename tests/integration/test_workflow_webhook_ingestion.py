@@ -1,0 +1,665 @@
+"""Phase 3 workflow-run webhook ingestion integration tests.
+
+GitHub HTTP is signed locally and the queue dispatcher is faked except for
+one explicit real-Redis test. PostgreSQL is real and savepoint-isolated.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from threading import Barrier
+from uuid import UUID
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from ciq.api.app import create_app
+from ciq.api.dependencies import get_workflow_ingestion_service
+from ciq.config import get_settings
+from ciq.persistence.models import (
+    IngestionOutbox,
+    WebhookDelivery,
+    WorkflowRun,
+)
+from ciq.persistence.uow import UnitOfWork
+from ciq.services.webhook_ingestion import WebhookIngestionService
+from ciq.workers import tasks as worker_tasks
+from ciq.workers.queue import RedisWorkflowRunDispatcher
+
+WEBHOOK_SECRET = "phase3-test-webhook-secret"
+INSTALLATION_ID = 187882769
+REPO_ID = 555001
+RUN_ID = 987654321
+OTHER_REPO_ID = 555002
+HEAD_SHA = "a" * 40
+
+
+class FakeDispatcher:
+    def __init__(self, *, fail_first: bool = False) -> None:
+        self.calls: list[tuple[UUID, UUID]] = []
+        self.fail_first = fail_first
+
+    def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
+        self.calls.append((workspace_id, workflow_run_id))
+        if self.fail_first and len(self.calls) == 1:
+            raise RuntimeError("redis unavailable")
+        return f"workflow-run-{workflow_run_id}"
+
+
+@pytest.fixture
+def ingestion_setup(ciq_session_factory, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "github_webhook_secret", WEBHOOK_SECRET)
+    dispatcher = FakeDispatcher()
+    service = WebhookIngestionService(dispatcher=dispatcher)
+    app = create_app()
+    app.dependency_overrides[get_workflow_ingestion_service] = lambda: service
+    with TestClient(app, follow_redirects=False, raise_server_exceptions=False) as client:
+        yield client, service, dispatcher
+
+
+def _seed_workspace(
+    session,
+    *,
+    installation_id: int = INSTALLATION_ID,
+    repo_id: int = REPO_ID,
+    monitoring_enabled: bool = True,
+    status: str = "active",
+) -> tuple[UUID, UUID]:
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        workspace = uow.workspaces.create(
+            installation_id=installation_id,
+            account_login="octocat",
+            account_type="User",
+            status=status,
+        )
+        repo = uow.repositories.create(
+            workspace_id=workspace.id,
+            github_repo_id=repo_id,
+            owner="octocat",
+            name="repo",
+            full_name="octocat/repo",
+            monitoring_enabled=monitoring_enabled,
+        )
+        uow.commit()
+        return workspace.id, repo.id
+
+
+def _payload(
+    *,
+    installation_id: int = INSTALLATION_ID,
+    repo_id: int = REPO_ID,
+    run_id: int = RUN_ID,
+    run_attempt: int = 1,
+) -> dict:
+    return {
+        "action": "completed",
+        "installation": {"id": installation_id},
+        "repository": {"id": repo_id, "full_name": "attacker-controlled/name"},
+        "workflow_run": {
+            "id": run_id,
+            "run_attempt": run_attempt,
+            "workflow_id": 424242,
+            "name": "CI",
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": HEAD_SHA,
+            "status": "completed",
+            "conclusion": "failure",
+            "created_at": "2026-12-09T10:00:00Z",
+            "updated_at": "2026-12-09T10:05:00Z",
+            "html_url": f"https://github.com/octocat/repo/actions/runs/{run_id}",
+        },
+    }
+
+
+def _post(client: TestClient, payload: dict, *, delivery_id: str = "delivery-1") -> object:
+    body = json.dumps(payload).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    return client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "content-type": "application/json",
+            "x-github-event": "workflow_run",
+            "x-github-delivery": delivery_id,
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+
+def _counts(session) -> dict[str, int]:
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        return {
+            "deliveries": uow.session.scalar(select(func.count()).select_from(WebhookDelivery))
+            or 0,
+            "runs": uow.session.scalar(select(func.count()).select_from(WorkflowRun)) or 0,
+            "outbox": uow.session.scalar(select(func.count()).select_from(IngestionOutbox)) or 0,
+        }
+
+
+def _only(session, model):
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        return uow.session.scalar(select(model))
+
+
+def test_valid_signed_completed_event_is_accepted_and_queued(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, repository_id = _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["status"] == "queued"
+    assert body["workflow_run_id"]
+    assert dispatcher.calls == [(workspace_id, UUID(body["workflow_run_id"]))]
+
+    session = ciq_session_factory()
+    delivery = _only(session, WebhookDelivery)
+    run = _only(session, WorkflowRun)
+    outbox = _only(session, IngestionOutbox)
+    assert delivery is not None and delivery.status == "queued"
+    assert delivery.repository_id == repository_id
+    assert run is not None and run.workspace_id == workspace_id
+    assert run.repository_id == repository_id
+    assert run.github_run_id == RUN_ID and run.run_attempt == 1
+    assert run.ingestion_status == "queued"
+    assert outbox is not None and outbox.status == "queued"
+    assert outbox.workflow_run_id == run.id
+    session.close()
+
+
+def test_invalid_signature_is_rejected_without_persistence_or_dispatch(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    body = json.dumps(_payload()).encode()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-bad-sig",
+            "x-hub-signature-256": "sha256=" + "0" * 64,
+        },
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "INVALID_SIGNATURE"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 0, "runs": 0, "outbox": 0}
+    session.close()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p["workflow_run"].pop("run_attempt"),
+        lambda p: p["workflow_run"].update(run_attempt=True),
+        lambda p: p["workflow_run"].update(head_sha="not-a-sha"),
+        lambda p: p["workflow_run"].update(head_branch=""),
+        lambda p: p["workflow_run"].update(status="in_progress"),
+        lambda p: p["workflow_run"].update(conclusion="bogus"),
+        lambda p: p["workflow_run"].update(created_at="2026-12-09T10:00:00"),
+        lambda p: p["workflow_run"].update(updated_at="not-a-date"),
+        lambda p: p["workflow_run"].update(
+            html_url="https://evil.example/octocat/repo/actions/runs/987654321"
+        ),
+        lambda p: p.update(repository={"id": "555001"}),
+        lambda p: p.pop("installation"),
+    ],
+)
+def test_malformed_completed_payload_is_rejected_safely(
+    ciq_session_factory, ingestion_setup, mutate
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    payload = copy.deepcopy(_payload())
+    mutate(payload)
+    response = _post(client, payload, delivery_id="delivery-malformed")
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_PAYLOAD"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 0, "runs": 0, "outbox": 0}
+    session.close()
+
+
+def test_missing_delivery_id_is_rejected(ciq_session_factory, ingestion_setup) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    body = json.dumps(_payload()).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 422
+    assert dispatcher.calls == []
+
+
+def test_unsupported_action_is_ignored_without_persistence(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    payload = _payload()
+    payload["action"] = "requested"
+    response = _post(client, payload)
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "ignored"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session)["runs"] == 0
+    session.close()
+
+
+def test_unknown_installation_is_not_ingested(ciq_session_factory, ingestion_setup) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload(installation_id=999999999))
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "ignored"
+    assert response.json()["reason"] == "UNKNOWN_INSTALLATION"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 0, "runs": 0, "outbox": 0}
+    session.close()
+
+
+def test_repository_from_another_workspace_is_never_accepted(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session, installation_id=INSTALLATION_ID, repo_id=REPO_ID)
+    _seed_workspace(session, installation_id=111111111, repo_id=OTHER_REPO_ID)
+    session.close()
+
+    response = _post(client, _payload(repo_id=OTHER_REPO_ID))
+
+    assert response.status_code == 202
+    assert response.json()["reason"] == "UNKNOWN_REPOSITORY"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session)["runs"] == 0
+    assert _counts(session)["outbox"] == 0
+    session.close()
+
+
+def test_inactive_workspace_is_not_ingested(ciq_session_factory, ingestion_setup) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session, status="suspended")
+    session.close()
+
+    response = _post(client, _payload())
+
+    assert response.status_code == 202
+    assert response.json()["reason"] == "WORKSPACE_INACTIVE"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session)["runs"] == 0
+    session.close()
+
+
+def test_monitoring_disabled_repository_is_ignored(ciq_session_factory, ingestion_setup) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session, monitoring_enabled=False)
+    session.close()
+
+    response = _post(client, _payload())
+
+    assert response.status_code == 202
+    assert response.json()["reason"] == "MONITORING_DISABLED"
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    delivery = _only(session, WebhookDelivery)
+    assert delivery is not None and delivery.status == "ignored"
+    assert _counts(session)["runs"] == 0
+    session.close()
+
+
+def test_duplicate_delivery_id_does_not_duplicate_work(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    first = _post(client, _payload())
+    second = _post(client, _payload())
+
+    assert first.json()["status"] == "queued"
+    assert second.status_code == 202
+    assert second.json()["status"] == "duplicate"
+    assert len(dispatcher.calls) == 1
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 1, "runs": 1, "outbox": 1}
+    session.close()
+
+
+def test_same_run_attempt_with_new_delivery_does_not_duplicate_run(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    first = _post(client, _payload(), delivery_id="delivery-a")
+    second = _post(client, _payload(), delivery_id="delivery-b")
+
+    assert first.json()["status"] == "queued"
+    assert second.json()["status"] == "duplicate"
+    assert second.json()["reason"] == "DUPLICATE_RUN"
+    assert len(dispatcher.calls) == 1
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 2, "runs": 1, "outbox": 1}
+    session.close()
+
+
+def test_new_run_attempt_is_distinct(ciq_session_factory, ingestion_setup) -> None:
+    client, _, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    first = _post(client, _payload(run_attempt=1), delivery_id="delivery-attempt-1")
+    second = _post(client, _payload(run_attempt=2), delivery_id="delivery-attempt-2")
+
+    assert first.json()["workflow_run_id"] != second.json()["workflow_run_id"]
+    assert len(dispatcher.calls) == 2
+    session = ciq_session_factory()
+    assert _counts(session)["runs"] == 2
+    session.close()
+
+
+def test_concurrent_duplicate_receipts_create_one_run(monkeypatch) -> None:
+    """Real concurrent transactions on a disposable database create one run."""
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    import ciq.persistence.uow as uow_module
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+    from ciq.persistence.models import Base
+
+    db_name = "ciq_phase3_concurrent"
+    admin_engine = create_engine(
+        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+        isolation_level="AUTOCOMMIT",
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    admin_engine.dispose()
+
+    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
+
+    seed_session = maker()
+    _seed_workspace(seed_session)
+    seed_session.close()
+
+    dispatcher = FakeDispatcher()
+    service = WebhookIngestionService(dispatcher=dispatcher)
+    parsed = parse_workflow_run_completed(_payload())
+    barrier = Barrier(2)
+
+    def receive() -> str:
+        barrier.wait(timeout=10)
+        receipt = service.receive_completed(
+            event=parsed,
+            delivery_id="delivery-concurrent",
+            payload_sha256="a" * 64,
+        )
+        if receipt.outbox_id is not None and receipt.workspace_id is not None:
+            service.dispatch_outbox(workspace_id=receipt.workspace_id, outbox_id=receipt.outbox_id)
+        return receipt.outcome
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(lambda _: receive(), range(2)))
+
+        assert sorted(outcomes) == ["duplicate", "queued"]
+        assert len(dispatcher.calls) == 1
+        check_session = maker()
+        assert _counts(check_session) == {"deliveries": 1, "runs": 1, "outbox": 1}
+        check_session.close()
+    finally:
+        engine.dispose()
+        admin_engine = create_engine(
+            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+            isolation_level="AUTOCOMMIT",
+        )
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": db_name},
+            )
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        admin_engine.dispose()
+
+
+def test_enqueue_failure_leaves_pending_outbox_then_recovers(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    client, service, dispatcher = ingestion_setup
+    dispatcher.fail_first = True
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    assert outbox is not None and outbox.status == "pending"
+    assert outbox.dispatch_attempts == 1
+    assert outbox.next_attempt_at is not None
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        row = uow.session.get(IngestionOutbox, outbox.id)
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.session.add(row)
+        uow.commit()
+    session.close()
+
+    counts = service.drain_pending_outbox()
+
+    assert counts["queued"] == 1
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    assert outbox.status == "queued"
+    assert len(dispatcher.calls) == 2
+    session.close()
+
+
+def test_postgres_failure_does_not_enqueue(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    client, _service, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    def fail_receive(**kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(WebhookIngestionService, "receive_completed", fail_receive)
+    response = _post(client, _payload())
+
+    assert response.status_code == 500
+    assert dispatcher.calls == []
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 0, "runs": 0, "outbox": 0}
+    session.close()
+
+
+def test_worker_claim_is_idempotent_and_retry_safe(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    client, _, _ = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+    response = _post(client, _payload())
+    run_id = response.json()["workflow_run_id"]
+
+    from ciq.persistence.repositories import WorkflowRunRepository
+
+    original_update = WorkflowRunRepository.update_ingestion_status
+    attempts = {"count": 0}
+
+    def flaky_update(self, run, ingestion_status):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient database failure")
+        return original_update(self, run, ingestion_status)
+
+    monkeypatch.setattr(WorkflowRunRepository, "update_ingestion_status", flaky_update)
+    with pytest.raises(RuntimeError, match="transient database failure"):
+        worker_tasks.process_workflow_run(str(workspace_id), run_id)
+
+    monkeypatch.setattr(WorkflowRunRepository, "update_ingestion_status", original_update)
+    assert worker_tasks.process_workflow_run(str(workspace_id), run_id) == "fetching_metadata"
+    assert worker_tasks.process_workflow_run(str(workspace_id), run_id) == "already_claimed"
+
+    session = ciq_session_factory()
+    run = _only(session, WorkflowRun)
+    outbox = _only(session, IngestionOutbox)
+    assert run.ingestion_status == "fetching_metadata"
+    assert outbox.processing_attempts == 1
+    session.close()
+
+
+def test_worker_dead_letter_callback_marks_terminal_state(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, _ = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+    response = _post(client, _payload())
+    run_id = response.json()["workflow_run_id"]
+
+    class FakeJob:
+        args = (str(workspace_id), run_id)
+        should_retry = False
+
+    worker_tasks.mark_workflow_run_dead_letter(
+        FakeJob(), None, RuntimeError, RuntimeError("boom"), None
+    )
+
+    session = ciq_session_factory()
+    run = _only(session, WorkflowRun)
+    delivery = _only(session, WebhookDelivery)
+    outbox = _only(session, IngestionOutbox)
+    assert run.ingestion_status == "failed"
+    assert delivery.status == "dead_letter"
+    assert outbox.status == "dead_letter"
+    session.close()
+
+
+def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) -> None:
+    from redis import Redis
+    from rq import Queue, SimpleWorker
+
+    client, _, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    run_id = UUID(response.json()["workflow_run_id"])
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        worker = SimpleWorker([queue], connection=redis_client)
+        worker.work(burst=True)
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    run = _only(session, WorkflowRun)
+    assert run is not None and run.ingestion_status == "fetching_metadata"
+    session.close()
+
+
+def test_real_redis_dispatcher_enqueues_opaque_job() -> None:
+    from redis import Redis
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.delete("rq:queue:ciq-workflow-ingestion")
+    dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        job_id = dispatcher.enqueue_workflow_run(workspace_id=workspace_id, workflow_run_id=run_id)
+
+        assert job_id == f"workflow-run-{run_id}"
+        from rq import Queue
+        from rq.job import Job
+
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = Job.fetch(job_id, connection=redis_client)
+        assert tuple(job.args) == (str(workspace_id), str(run_id))
+        assert job.meta == {"workflow_run_id": str(run_id)}
+        assert "payload" not in str(job.args).lower()
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
