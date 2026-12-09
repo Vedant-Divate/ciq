@@ -1,10 +1,9 @@
 # Phase 2 verification — GitHub identity, App installation, and repository selection
 
 Date: 2026-12-02 (live GitHub verification and frontend sync: 2026-12-03;
-end-to-end integration correction: 2026-12-07)
+end-to-end integration correction: 2026-12-07; live setup-callback
+verification: 2026-12-08)
 Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
-The owner's live setup verification is recorded; no further code changes are
-claimed.
 The GitHub identity, installation verification, workspace provisioning,
 repository selection, monitoring toggle, disconnect and installation lifecycle
 paths are verified against a real PostgreSQL database and the owner's real
@@ -13,9 +12,13 @@ selection screens were generated in Google AI Studio and synced into
 `frontend/` (`docs/verification/frontend-sync.md`). The earlier review findings
 (admin authority, token refresh, permission validation, key rotation) and the
 integration fixes (frontend setup CTA, strict expiry validation, rate-limit
-handling and robust setup lookup) are implemented and tested. The live GitHub
-Setup URL callback has **not** been verified by the owner; that manual step is
-outstanding (Q-18). No approval is claimed by the coding agent.
+handling and robust setup lookup) are implemented and tested. The owner's live
+GitHub Setup URL callback was verified on 2026-12-08 (see “Live browser
+verification” below): the browser returned to
+`http://127.0.0.1:3000/onboarding?setup=complete`, the “Setup complete” banner
+appeared, `/api/me` was reloaded with the real authenticated user, and the
+existing workspace was reused rather than duplicated. Q-18 is resolved. No
+approval is claimed by the coding agent.
 
 No Phase 3 work was started: no workflow_run ingestion, no queue, no log
 pipeline, no diagnosis, no write operations against GitHub.
@@ -667,12 +670,13 @@ ISO-formatted token expiry (`43abd77`) and the default-body 404 (`c26c146`).
 A nonce mismatch used to burn the single-use state and force a new flow; that
 was fixed in `30abbfc`, which is what allowed the callback replay above.
 
-**Scope of this evidence:** the recorded journey predates the administrator
-authority correction. Under the corrected implementation the same plain
-`connect` call returns `member`, not `admin`; `admin` requires the setup flow.
-The live setup callback was **not** executed against GitHub — that flow is
-covered by the mocked transport and PostgreSQL tests in
-`tests/security/test_installation_authorization.py`.
+**Scope of this evidence:** the journey recorded above predates the
+administrator-authority correction. Under the corrected implementation the
+same plain `connect` call returns `member`, not `admin`; `admin` requires the
+setup flow. At the time of that transcript the live setup callback had not
+been executed against GitHub; it was subsequently verified by the owner on
+2026-12-08 (see “Live browser verification” below). The mocked-transport and
+PostgreSQL coverage is in `tests/security/test_installation_authorization.py`.
 
 ### Real installation permission map (App API, 2026-12-03)
 

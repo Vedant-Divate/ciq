@@ -173,6 +173,9 @@ pnpm -C frontend build      -> 1685 modules, built
 exit 0
 ```
 
+These counts are recorded from the local verification run; they are not newly
+executed GitHub Actions checks.
+
 Migration smoke test on disposable DB `ciq_phase2_fix_mig`: upgrade head,
 downgrade -1, upgrade head, `has_refresh_token_expires_at: True`,
 `has_key_version: True`, `existing_token_rows_preserved: True`, DB dropped.
@@ -217,15 +220,25 @@ reconciled, live evidence preserved, status pending review),
 
 ## M. Remaining limitations
 
-- The GitHub App Setup URL could not be verified programmatically (`GET /app`
-  does not expose it). The owner must configure it to
-  `{CIQ_PUBLIC_URL}/api/installations/setup/callback` and complete the live
-  browser callback before the end-to-end flow is claimed verified (Q-18).
-- Live setup callback against GitHub was not executed; the flow is verified
-  in-process with mocked transport and real PostgreSQL against a disposable
-  DB (OAuth callback 302 → session, setup start 302 + `ciq_setup` cookie,
-  setup callback 302 to `/onboarding?setup=complete`, workspace role `admin`,
-  repositories visible, replay rejected). The owner must still repeat it live.
+- The GitHub App Setup URL cannot be independently retrieved through the
+  available App API (`GET /app` does not expose it). The setting therefore rests
+  on the owner's own configuration and observation: the owner configured the
+  GitHub App Setup URL to `{CIQ_PUBLIC_URL}/api/installations/setup/callback`
+  and enabled "Redirect on update" (Q-18, resolved by owner observation on
+  2026-12-08). The coding agent did not change GitHub App settings.
+- The live browser journey was owner-verified on 2026-12-08, not independently
+  executed by the coding agent: the browser returned to
+  `http://127.0.0.1:3000/onboarding?setup=complete`, the "Setup complete"
+  banner appeared, `/api/me` was reloaded with the real authenticated user,
+  and the existing workspace was reused rather than duplicated. The in-process
+  derivation of the same flow (mocked GitHub transport, disposable DB: OAuth
+  callback 302 → session, setup start 302 + `ciq_setup` cookie, setup callback
+  302, workspace role `admin`, repositories visible, replay rejected) remains
+  recorded separately as automated evidence and is not presented as live-browser
+  evidence. The December 8 callback screenshot alone does not prove the live
+  `Role: admin` assignment or visibility of specific repositories such as
+  `ciq-phase0-spike` and `seekr`; administrator authorization is evidenced by
+  the backend tests in `tests/security/test_installation_authorization.py`.
 - GitHub does not document an installation-level user role; admin proof uses
   personal account ownership or repository-level admin flags. Installations
   with mixed admin rights cannot be initialized by CIQ and need an
