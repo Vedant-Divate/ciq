@@ -1,21 +1,23 @@
-"""GitHub webhook receiver for installation lifecycle events.
+"""GitHub webhook receiver.
 
 The receiver is protected by the raw-body HMAC-SHA256 signature that GitHub
-sends in ``X-Hub-Signature-256``. It handles only the installation lifecycle
-events CIQ needs in Phase 2:
+sends in ``X-Hub-Signature-256``. It handles:
 
-* ``installation`` — created / suspended / unsuspended / deleted /
-  ``new_permissions_accepted``
-* ``installation_repositories`` — added / removed
+* ``installation`` lifecycle events;
+* ``installation_repositories`` added/removed events; and
+* ``workflow_run`` ``completed`` events through the durable Phase 3
+  ingestion service (tenant validation, delivery/run idempotency, outbox).
 
-Every other event (including ``workflow_run``, which Phase 3 owns) is
-acknowledged safely without being processed. No payload body is persisted:
-only the resulting workspace status and a minimal audit event.
+Every other event/action is acknowledged safely without processing. No raw
+payload body is persisted: lifecycle handling stores workspace status/audit
+metadata, and workflow ingestion stores only validated minimal fields plus a
+payload hash.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from typing import Any
 
@@ -23,10 +25,18 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from ciq.api.dependencies import get_optional_github_client
+from ciq.api.dependencies import get_optional_github_client, get_workflow_ingestion_service
 from ciq.api.errors import ApiError
 from ciq.config import get_settings
 from ciq.integrations.github.webhooks import verify_signature
+from ciq.integrations.github.workflow_run import (
+    WorkflowRunPayloadError,
+    parse_workflow_run_completed,
+)
+from ciq.services.webhook_ingestion import (
+    WebhookIngestionService,
+    WebhookIngestionUnavailable,
+)
 from ciq.services.workspaces import (
     STATUS_ACTIVE,
     STATUS_PERMISSIONS_CHANGED,
@@ -47,6 +57,9 @@ class WebhookAck(BaseModel):
     status: str
     event: str | None = None
     action: str | None = None
+    reason: str | None = None
+    workflow_run_id: str | None = None
+    webhook_delivery_id: str | None = None
 
 
 def _installation_id(payload: dict[str, Any]) -> int | None:
@@ -64,10 +77,105 @@ def _installation_id(payload: dict[str, Any]) -> int | None:
     return None
 
 
+def _ack_response(
+    *,
+    status: str,
+    event: str | None,
+    action: str | None,
+    delivery_id: str | None,
+    reason: str | None = None,
+    workflow_run_id: str | None = None,
+    webhook_delivery_id: str | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=202,
+        content=WebhookAck(
+            status=status,
+            event=event,
+            action=action,
+            reason=reason,
+            workflow_run_id=workflow_run_id,
+            webhook_delivery_id=webhook_delivery_id,
+        ).model_dump(),
+        headers={"X-GitHub-Delivery": delivery_id} if delivery_id else None,
+    )
+
+
+def _handle_workflow_run(
+    *,
+    ingestion_service: WebhookIngestionService,
+    payload: dict[str, Any],
+    raw_body: bytes,
+    delivery_id: str | None,
+    action: str | None,
+) -> JSONResponse:
+    if action != "completed":
+        return _ack_response(
+            status="ignored",
+            event="workflow_run",
+            action=action,
+            delivery_id=delivery_id,
+            reason="UNSUPPORTED_ACTION",
+        )
+    if not delivery_id:
+        raise ApiError(
+            "INVALID_PAYLOAD",
+            "Webhook delivery ID is required",
+            422,
+            details={"field": "x-github-delivery"},
+        )
+    try:
+        event = parse_workflow_run_completed(payload)
+    except WorkflowRunPayloadError as exc:
+        raise ApiError(
+            "INVALID_PAYLOAD",
+            "Webhook payload is missing or has invalid required fields",
+            422,
+            details={"field": exc.field},
+        ) from exc
+
+    payload_sha256 = hashlib.sha256(raw_body).hexdigest()
+    try:
+        receipt = ingestion_service.receive_completed(
+            event=event,
+            delivery_id=delivery_id,
+            payload_sha256=payload_sha256,
+        )
+    except WebhookIngestionUnavailable as exc:
+        raise ApiError(
+            "INGESTION_UNAVAILABLE",
+            "Workflow webhook could not be durably accepted",
+            503,
+        ) from exc
+
+    status = receipt.outcome
+    if receipt.outbox_id is not None and receipt.workspace_id is not None:
+        dispatched = ingestion_service.dispatch_outbox(
+            workspace_id=receipt.workspace_id,
+            outbox_id=receipt.outbox_id,
+        )
+        if receipt.outcome == "queued":
+            status = "queued" if dispatched else "accepted"
+    return _ack_response(
+        status=status,
+        event="workflow_run",
+        action=action,
+        delivery_id=delivery_id,
+        reason=receipt.reason,
+        workflow_run_id=str(receipt.workflow_run_id) if receipt.workflow_run_id else None,
+        webhook_delivery_id=(
+            str(receipt.webhook_delivery_pk) if receipt.webhook_delivery_pk else None
+        ),
+    )
+
+
 @router.post("/api/webhooks/github", response_model=WebhookAck)
 async def github_webhook(
     request: Request,
     github_client=Depends(get_optional_github_client),  # noqa: B008
+    ingestion_service: WebhookIngestionService = Depends(  # noqa: B008
+        get_workflow_ingestion_service
+    ),
 ) -> JSONResponse:
     """Receive a GitHub App webhook delivery."""
 
@@ -107,6 +215,15 @@ async def github_webhook(
 
     action = str(payload.get("action") or "") or None
     installation_id = _installation_id(payload)
+
+    if event == "workflow_run":
+        return _handle_workflow_run(
+            ingestion_service=ingestion_service,
+            payload=payload,
+            raw_body=raw_body,
+            delivery_id=delivery_id,
+            action=action,
+        )
 
     if event not in SUPPORTED_EVENTS or installation_id is None:
         return JSONResponse(

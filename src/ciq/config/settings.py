@@ -56,6 +56,14 @@ class Settings(BaseSettings):
     # Ingestion safety limits (Phase 2 uses the webhook body cap).
     max_webhook_bytes: int = 1_048_576
 
+    # Redis/RQ workflow-ingestion dispatch.
+    worker_queue_name: str = "ciq-workflow-ingestion"
+    worker_max_retries: int = 5
+    worker_job_timeout_seconds: int = 300
+    webhook_dispatch_max_attempts: int = 5
+    webhook_dispatch_retry_base_seconds: int = 5
+    webhook_dispatch_retry_max_seconds: int = 300
+
     # Cookie hardening. ``None`` means "derive from CIQ_ENV": Secure is
     # enabled automatically outside development.
     session_cookie_secure: bool | None = None

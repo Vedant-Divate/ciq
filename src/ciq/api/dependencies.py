@@ -19,7 +19,9 @@ from ciq.config import get_settings
 from ciq.integrations.github.client import GitHubClient
 from ciq.persistence.uow import unit_of_work
 from ciq.services.auth import AuthService
+from ciq.services.webhook_ingestion import WebhookIngestionService
 from ciq.services.workspaces import ROLE_ADMIN, WorkspaceService
+from ciq.workers.queue import RedisWorkflowRunDispatcher
 
 SESSION_COOKIE_NAME = "ciq_session"
 OAUTH_COOKIE_NAME = "ciq_oauth"
@@ -88,6 +90,12 @@ def get_workspace_service(
     github_client: GitHubClient | None = Depends(get_optional_github_client),  # noqa: B008
 ) -> WorkspaceService:
     return WorkspaceService(github_client=github_client)
+
+
+def get_workflow_ingestion_service() -> WebhookIngestionService:
+    """Build the webhook ingestion service with the Redis/RQ dispatcher."""
+
+    return WebhookIngestionService(dispatcher=RedisWorkflowRunDispatcher())
 
 
 def get_current_session(request: Request) -> SessionData:
