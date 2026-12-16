@@ -55,11 +55,11 @@ expected queue origin, task, workspace/run arguments and an explicitly
 usable RQ status. Unknown inspection results fail closed and are retried
 later; they never acknowledge dispatch. Policies:
 
-- usable queued/started/deferred/scheduled/created/ready/rate-limited: leave
-  untouched;
-- missing while the run is still `queued`: transform the reconciliation
-  lease into a dispatch claim and re-enqueue the same deterministic job,
-  bounded by dispatch attempts;
+- usable queued/started, or scheduled with a verified active scheduler:
+  leave untouched;
+- missing or created-but-not-enqueued while the run is still `queued`:
+  transform the reconciliation lease into a dispatch claim and enqueue the
+  same deterministic job, bounded by dispatch attempts;
 - failed/stopped/canceled or finished-but-unclaimed: dead-letter delivery,
   outbox and run coherently;
 - job-id/task/argument/queue-origin conflict: dead-letter coherently;
@@ -70,17 +70,24 @@ work, but periodic reconciliation remains necessary for canceled, failed or
 disappeared jobs whose callbacks do not run.
 
 Existing-job inspection is fail-closed. `CREATED` is usable only if the job
-is actually present in the expected queue's job list; otherwise the
-dispatcher promotes that exact validated job through `Queue.enqueue_job`
-rather than creating a second job. `SCHEDULED` is usable only when the
-stable-name CIQ scheduler heartbeat for the expected queue is fresh.
+is actually present in the expected queue's job list; otherwise a Lua-guarded
+Redis promotion atomically changes that exact validated job to queued and
+pushes it only if absent, so stale lease holders cannot duplicate the queue
+entry. `SCHEDULED` is usable only when the elected scheduler discovered from
+RQ's queue lock has a fresh heartbeat for the expected queue.
 `DEFERRED`, `READY_TO_ENQUEUE` and `RATE_LIMITED` are unsupported for CIQ
 jobs, and unknown statuses or inspection errors are never acknowledged as
-queued. Interval retries therefore require the scheduler started by the
-worker entry point before its recovery thread: POSIX scheduler creation
-uses spawn/fork from the still-single-threaded supervisor, while Windows
-uses RQ's spawn-based scheduler process. RQ lock election keeps one active
-scheduler per queue.
+queued.
+
+Each scheduler candidate uses RQ's unique random owner identity (never a
+shared constant token), so only one process can acquire/refresh the queue
+lock. Inspection reads the lock owner and validates that scheduler's
+metadata/heartbeat. The worker entry point starts the scheduler before the
+recovery thread and supervises it from the recovery loop: unexpected child
+death is detected, the dead owner's lock is left to expire safely, and a new
+unique candidate is spawned (never forked) only after election. Interval
+retries therefore always have a supervised promoter in the documented
+deployment.
 
 Worker runtime by platform (RQ 3.0.1): Windows uses `SimpleWorker`, which
 never calls `os.fork()` but executes in-process (no process isolation and no
@@ -126,7 +133,9 @@ Integration and security tests cover PostgreSQL commit failure (no enqueue),
 Redis enqueue failure and recovery-loop polling, expired/active dispatch
 leases, reconciliation of an existing deterministic Redis job, job-id and
 queue-origin conflicts, every terminal RQ status classification, status
-lookup failure failing closed, missing/stopped/canceled/failed queued-job
+lookup failure failing closed, scheduler election with distinct owners,
+unexpected scheduler-child death and lock-expiry recovery, created-job
+promotion race after lease expiry, missing/stopped/canceled/failed queued-job
 reconciliation, two concurrent dispatchers and two concurrent reconcilers,
 coherent retryable and terminal status transitions, late-failure protection
 after worker claim, duplicate deliveries/attempts, replay, worker claim

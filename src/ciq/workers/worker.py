@@ -13,8 +13,11 @@ The process runs two cooperating loops:
 The recovery thread therefore recovers accepted work after API/worker
 restart or a Redis outage without requiring another GitHub delivery. It
 sleeps between polls, including after errors, and stops when the stop event
-is set. The RQ worker itself remains responsible for job execution, bounded
-retries and the terminal dead-letter callback.
+is set. Before each poll it also supervises the scheduler subprocess: each
+candidate uses a unique RQ lock-owner identity, a dead child's lock is left
+to expire safely, and a replacement is spawned only after election. The RQ
+worker itself remains responsible for job execution, bounded retries and the
+terminal dead-letter callback.
 
 Platform model (RQ 3.0.1): Windows uses ``SimpleWorker`` (same-process
 execution; no fork, but no process isolation or enforced death-penalty
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import multiprocessing
 import os
 import platform
 import signal
@@ -36,10 +40,10 @@ from collections.abc import Callable
 from redis import Redis
 from rq import Queue, SimpleWorker, SpawnWorker, Worker
 from rq.scheduler import RQScheduler
+from rq.scheduler import run as run_scheduler
 
 from ciq.config import get_settings
 from ciq.services.webhook_ingestion import WebhookIngestionService
-from ciq.workers.queue import RedisWorkflowRunDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -72,30 +76,23 @@ def build_worker(
     return selected([queue], connection=redis_client, name="ciq-workflow-ingestion")
 
 
-def start_scheduler(connection: Redis | None = None) -> RQScheduler | None:
-    """Start the singleton RQ scheduler for the configured queue, if elected.
+def _start_scheduler_process(scheduler: RQScheduler) -> None:
+    """Start an elected scheduler in a spawned process (never via fork).
 
-    This is called before the recovery thread starts, so POSIX scheduler
-    process creation never forks a multithreaded supervisor. RQ's Redis lock
-    election ensures only one scheduler for the queue promotes scheduled
-    retries; other worker processes proceed without a duplicate scheduler.
+    RQ's own ``RQScheduler.start`` uses fork on POSIX. Spawning a fresh
+    interpreter avoids forking either the single-threaded entry point or,
+    when a replacement is elected later, the multithreaded recovery process.
+    The scheduler's unique name (its lock owner token) is preserved in the
+    pickled scheduler object across spawn.
     """
 
-    settings = get_settings()
-    redis_client = connection or Redis.from_url(settings.redis_url, socket_connect_timeout=2)
-    queue = Queue(settings.worker_queue_name, connection=redis_client)
-    scheduler = RQScheduler(
-        [queue],
-        connection=redis_client,
-        name=RedisWorkflowRunDispatcher.scheduler_name(settings.worker_queue_name),
+    scheduler._status = RQScheduler.Status.STARTED
+    scheduler._connection = None
+    process = multiprocessing.get_context("spawn").Process(
+        target=run_scheduler, args=(scheduler,), name="Scheduler"
     )
-    scheduler.acquire_locks()
-    if not scheduler.acquired_locks:
-        logger.info("outbox_scheduler_not_elected queue=%s", settings.worker_queue_name)
-        return scheduler
-    scheduler.start()
-    logger.info("outbox_scheduler_started queue=%s", settings.worker_queue_name)
-    return scheduler
+    scheduler._process = process
+    process.start()
 
 
 def stop_scheduler(scheduler: RQScheduler | None) -> None:
@@ -111,14 +108,108 @@ def stop_scheduler(scheduler: RQScheduler | None) -> None:
         if process.is_alive():
             process.terminate()
             process.join(timeout=5)
+        if not process.is_alive():
+            # Windows termination can bypass the child's cleanup handler.
+            # Release only locks still owned by this scheduler's unique token
+            # (RQ's release script is token-checked).
+            with contextlib.suppress(Exception):
+                scheduler.release_locks()
     else:
         scheduler.stop()
+
+
+class SchedulerSupervisor:
+    """Own at most one unique-identity RQ scheduler for the CIQ queue.
+
+    Each candidate uses RQ's default random scheduler name as its lock owner
+    token, so two supervisors cannot both refresh one lock. The supervisor
+    discovers the elected owner from Redis when checking liveness. If its
+    child dies, the dead owner's lock is left to expire naturally (or until
+    an operator/Redis expiry), then a fresh unique candidate can be elected;
+    no competing scheduler is started while that lock remains valid.
+    """
+
+    def __init__(self, connection: Redis | None = None) -> None:
+        self._settings = get_settings()
+        self._owns_connection = connection is None
+        self._connection = connection or Redis.from_url(
+            self._settings.redis_url, socket_connect_timeout=2
+        )
+        self.scheduler: RQScheduler | None = None
+
+    def _lock_owner(self) -> str | None:
+        owner = self._connection.get(RQScheduler.get_locking_key(self._settings.worker_queue_name))
+        if owner is None:
+            return None
+        return owner.decode("utf-8") if isinstance(owner, bytes) else str(owner)
+
+    def ensure(self) -> bool:
+        """Ensure an elected scheduler process exists; return whether one is active."""
+
+        try:
+            if self.scheduler is not None:
+                process = self.scheduler._process
+                if process is not None and process.is_alive():
+                    owner = self._lock_owner()
+                    if owner == self.scheduler.name:
+                        return True
+                    if owner is not None:
+                        # Another unique scheduler owns the queue. Stop ours;
+                        # RQ's token-checked release cannot free their lock.
+                        stop_scheduler(self.scheduler)
+                        self.scheduler = None
+                        return True
+                    return False
+                self.scheduler = None
+
+            queue = Queue(self._settings.worker_queue_name, connection=self._connection)
+            candidate = RQScheduler([queue], connection=self._connection)
+            candidate.acquire_locks()
+            if not candidate.acquired_locks:
+                logger.info(
+                    "outbox_scheduler_not_elected queue=%s",
+                    self._settings.worker_queue_name,
+                )
+                return False
+            try:
+                _start_scheduler_process(candidate)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    candidate.release_locks()
+                raise
+            self.scheduler = candidate
+            logger.info(
+                "outbox_scheduler_started queue=%s",
+                self._settings.worker_queue_name,
+            )
+            return True
+        except Exception as exc:  # Redis/process failures are retried next poll
+            logger.warning(
+                "outbox_scheduler_supervision_failed error_type=%s",
+                type(exc).__name__,
+            )
+            return False
+
+    def stop(self) -> None:
+        stop_scheduler(self.scheduler)
+        self.scheduler = None
+        if self._owns_connection:
+            self._connection.close()
+
+
+def start_scheduler(connection: Redis | None = None) -> RQScheduler | None:
+    """Start one uniquely identified scheduler candidate, if elected."""
+
+    supervisor = SchedulerSupervisor(connection)
+    supervisor.ensure()
+    return supervisor.scheduler
 
 
 def run_outbox_recovery_loop(
     stop_event: threading.Event,
     *,
     service: WebhookIngestionService | None = None,
+    scheduler_supervisor: SchedulerSupervisor | None = None,
     poll_interval_seconds: float | None = None,
     batch_size: int | None = None,
     wait_func: Callable[[float], bool] | None = None,
@@ -137,6 +228,8 @@ def run_outbox_recovery_loop(
 
     while not stop_event.is_set():
         try:
+            if scheduler_supervisor is not None:
+                scheduler_supervisor.ensure()
             counts = ingestion_service.drain_pending_outbox(limit=batch)
             logger.info(
                 "outbox_recovery attempted=%s queued=%s failed=%s dead_letter=%s",
@@ -157,19 +250,17 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     settings = get_settings()
     connection = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
-    scheduler: RQScheduler | None = None
+    supervisor = SchedulerSupervisor(connection)
     try:
-        # Start/elect the scheduler before any thread exists. On POSIX its
-        # process is forked from a single-threaded parent; on Windows it is
-        # spawned. Interval retries therefore always have a promoter.
-        try:
-            scheduler = start_scheduler(connection)
-        except Exception as exc:  # recovery/worker loops surface Redis state
-            logger.warning("outbox_scheduler_start_failed error_type=%s", type(exc).__name__)
+        # Elect/start the scheduler before any thread exists. Its process is
+        # spawned (never forked), and the recovery loop supervises it from
+        # this point onward. Interval retries therefore have a promoter.
+        supervisor.ensure()
         stop_event = threading.Event()
         recovery_thread = threading.Thread(
             target=run_outbox_recovery_loop,
             args=(stop_event,),
+            kwargs={"scheduler_supervisor": supervisor},
             name="ciq-outbox-recovery",
             daemon=True,
         )
@@ -182,7 +273,7 @@ def main() -> None:
                 timeout=max(1.0, settings.webhook_outbox_poll_interval_seconds + 1)
             )
     finally:
-        stop_scheduler(scheduler)
+        supervisor.stop()
         connection.close()
 
 

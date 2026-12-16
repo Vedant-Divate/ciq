@@ -1525,16 +1525,6 @@ def test_scheduler_promotes_scheduled_jobs_and_recovers_after_restart() -> None:
             time.sleep(0.1)
         assert Job.fetch(first.id, connection=redis_client).get_status() == JobStatus.QUEUED
 
-        inspection = (
-            RedisWorkflowRunDispatcher(redis_client=redis_client).inspect_workflow_run_job(
-                workspace_id=UUID(str(first.args[0])) if first.args else UUID(int=1),
-                workflow_run_id=UUID(int=3),
-            )
-            if False
-            else None
-        )
-        assert inspection is None
-
         stop_scheduler(scheduler)
         scheduler = None
         second = queue.enqueue_at(
@@ -1702,6 +1692,263 @@ def test_interval_retry_exhaustion_dead_letters_linked_rows(
     assert _only(session, WebhookDelivery).status == "dead_letter"
     assert _only(session, IngestionOutbox).status == "dead_letter"
     session.close()
+
+
+def test_scheduler_election_unique_owner_and_safe_release() -> None:
+    from redis import Redis
+    from rq.scheduler import RQScheduler
+
+    from ciq.workers.worker import SchedulerSupervisor
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    lock_key = RQScheduler.get_locking_key("ciq-workflow-ingestion")
+    first = SchedulerSupervisor(redis_client)
+    second = SchedulerSupervisor(redis_client)
+    try:
+        assert first.ensure() is True
+        assert first.scheduler is not None
+        first_process = first.scheduler._process
+        assert first_process is not None and first_process.is_alive()
+        owner_before = redis_client.get(lock_key)
+        assert owner_before is not None
+        assert owner_before.decode() == first.scheduler.name
+
+        assert second.ensure() is False
+        assert second.scheduler is None
+        assert redis_client.get(lock_key) == owner_before
+
+        second.stop()
+        assert redis_client.get(lock_key) == owner_before
+        assert first_process.is_alive()
+
+        first.stop()
+        assert redis_client.get(lock_key) is None
+        assert not first_process.is_alive()
+
+        assert second.ensure() is True
+        assert second.scheduler is not None
+        assert second.scheduler._process is not None
+        assert second.scheduler._process.is_alive()
+        assert redis_client.get(lock_key).decode() == second.scheduler.name
+    finally:
+        first.stop()
+        second.stop()
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_scheduler_supervisor_recovers_after_unexpected_child_death() -> None:
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import Job, JobStatus
+    from rq.scheduler import RQScheduler
+
+    from ciq.workers.worker import SchedulerSupervisor
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    supervisor = SchedulerSupervisor(redis_client)
+    lock_key = RQScheduler.get_locking_key("ciq-workflow-ingestion")
+    try:
+        assert supervisor.ensure() is True
+        assert supervisor.scheduler is not None
+        child = supervisor.scheduler._process
+        assert child is not None and child.is_alive()
+
+        child.kill()
+        child.join(timeout=10)
+        assert not child.is_alive()
+
+        # The dead owner's lock remains valid until expiry; ensure must not
+        # start a competing scheduler or release the dead owner's token.
+        assert supervisor.ensure() is False
+        assert supervisor.scheduler is None
+        assert redis_client.get(lock_key) is not None
+
+        # Simulate lock expiry elapsing, then a fresh unique candidate wins.
+        redis_client.expire(lock_key, 1)
+        time.sleep(1.2)
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = queue.enqueue_at(
+            datetime.now(UTC) - timedelta(seconds=1),
+            "os.getpid",
+            job_id="scheduled-after-supervisor-recovery",
+        )
+        assert supervisor.ensure() is True
+        deadline = time.time() + 5
+        while (
+            time.time() < deadline
+            and Job.fetch(job.id, connection=redis_client).get_status() != JobStatus.QUEUED
+        ):
+            time.sleep(0.1)
+        assert Job.fetch(job.id, connection=redis_client).get_status() == JobStatus.QUEUED
+    finally:
+        supervisor.stop()
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_scheduler_supervisor_tolerates_redis_outage_on_ensure() -> None:
+    from redis import Redis
+
+    from ciq.workers.worker import SchedulerSupervisor
+
+    redis_client = Redis.from_url(
+        "redis://127.0.0.1:6399/15", socket_connect_timeout=0.2, socket_timeout=0.2
+    )
+    supervisor = SchedulerSupervisor(redis_client)
+    try:
+        assert supervisor.ensure() is False
+        assert supervisor.scheduler is None
+    finally:
+        redis_client.close()
+
+
+def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
+    monkeypatch,
+) -> None:
+    """A stale claimant resuming after lease expiry cannot duplicate the queue entry."""
+
+    import threading
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    import ciq.persistence.uow as uow_module
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+    from ciq.persistence.models import Base
+    from ciq.workers.worker import build_worker
+
+    db_name = "ciq_phase3_promotion_race"
+    admin_engine = create_engine(
+        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+        isolation_level="AUTOCOMMIT",
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    admin_engine.dispose()
+
+    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        seed_session = maker()
+        workspace_id, _ = _seed_workspace(seed_session)
+        seed_session.close()
+
+        seed_service = WebhookIngestionService(dispatcher=FakeDispatcher())
+        receipt = seed_service.receive_completed(
+            event=parse_workflow_run_completed(_payload()),
+            delivery_id="delivery-promotion-race",
+            payload_sha256="e" * 64,
+        )
+        assert receipt.outbox_id is not None and receipt.workflow_run_id is not None
+
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        created_job = queue.create_job(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(receipt.workflow_run_id)),
+            job_id=f"workflow-run-{receipt.workflow_run_id}",
+            status=JobStatus.CREATED,
+            meta={"workflow_run_id": str(receipt.workflow_run_id)},
+        )
+        created_job.save()
+        assert queue.count == 0
+
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        class PausingDispatcher:
+            def inspect_workflow_run_job(self, **kwargs):
+                return real_dispatcher.inspect_workflow_run_job(**kwargs)
+
+            def enqueue_workflow_run(self, **kwargs):
+                with calls_lock:
+                    calls.append("called")
+                    first = len(calls) == 1
+                if first:
+                    entered.set()
+                    assert release.wait(timeout=10)
+                return real_dispatcher.enqueue_workflow_run(**kwargs)
+
+        first_results: list[bool] = []
+
+        def first_dispatch() -> None:
+            service = WebhookIngestionService(dispatcher=PausingDispatcher())
+            first_results.append(
+                service.dispatch_outbox(workspace_id=workspace_id, outbox_id=receipt.outbox_id)
+            )
+
+        thread = threading.Thread(target=first_dispatch)
+        thread.start()
+        assert entered.wait(timeout=10)
+
+        # Expire the first claimant's lease, then let a second claimant win.
+        expire_session = maker()
+        with UnitOfWork(expire_session, close_on_exit=False) as uow:
+            row = uow.session.get(IngestionOutbox, receipt.outbox_id)
+            row.dispatch_lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            uow.session.add(row)
+            uow.commit()
+        expire_session.close()
+
+        second_service = WebhookIngestionService(dispatcher=real_dispatcher)
+        assert (
+            second_service.dispatch_outbox(workspace_id=workspace_id, outbox_id=receipt.outbox_id)
+            is True
+        )
+        release.set()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        # The stale claimant observes the already-queued job but must not
+        # overwrite the winner's lease/attempt acknowledgement (checked below).
+        assert first_results == [True]
+
+        entries = redis_client.lrange(queue.key, 0, -1)
+        assert entries.count(f"workflow-run-{receipt.workflow_run_id}".encode()) == 1
+        assert queue.count == 1
+
+        build_worker(connection=redis_client).work(burst=True)
+
+        check_session = maker()
+        run = _only(check_session, WorkflowRun)
+        outbox = _only(check_session, IngestionOutbox)
+        assert run.ingestion_status == "fetching_metadata"
+        assert outbox.processing_attempts == 1
+        assert outbox.dispatch_attempts == 2
+        check_session.close()
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+        engine.dispose()
+        admin_engine = create_engine(
+            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+            isolation_level="AUTOCOMMIT",
+        )
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": db_name},
+            )
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        admin_engine.dispose()
 
 
 def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None:

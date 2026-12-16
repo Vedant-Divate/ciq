@@ -19,6 +19,7 @@ from rq.callbacks import Callback
 from rq.exceptions import DuplicateJobError, NoSuchJobError
 from rq.job import Job, JobStatus
 from rq.scheduler import RQScheduler, SchedulerNotFound
+from rq.utils import utcformat
 
 from ciq.config import get_settings
 
@@ -54,6 +55,27 @@ TERMINAL_JOB_STATUSES = frozenset(
         JobStatus.CANCELED,
     }
 )
+
+# Atomically promote one persisted CREATED job iff it is not already queued.
+# KEYS[1]=job hash, KEYS[2]=queue list; ARGV[1]=job id, ARGV[2]=direction,
+# ARGV[3]=created status, ARGV[4]=queued status, ARGV[5]=enqueued_at.
+_PROMOTE_CREATED_JOB_SCRIPT = """
+for _, queued_id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+    if queued_id == ARGV[1] then
+        return 2
+    end
+end
+if redis.call('HGET', KEYS[1], 'status') ~= ARGV[3] then
+    return 0
+end
+redis.call('HSET', KEYS[1], 'status', ARGV[4], 'enqueued_at', ARGV[5])
+if ARGV[2] == 'L' then
+    redis.call('LPUSH', KEYS[2], ARGV[1])
+else
+    redis.call('RPUSH', KEYS[2], ARGV[1])
+end
+return 1
+"""
 
 
 class QueueDispatchError(RuntimeError):
@@ -120,18 +142,21 @@ class RedisWorkflowRunDispatcher:
     def _job_id(self, workflow_run_id: UUID) -> str:
         return f"workflow-run-{workflow_run_id}"
 
-    @staticmethod
-    def scheduler_name(queue_name: str) -> str:
-        return f"ciq-{queue_name}"
-
     def _scheduler_is_active(self) -> bool:
-        """Return whether the stable-name CIQ scheduler is heartbeating."""
+        """Return whether the elected scheduler for this queue is heartbeating.
 
+        The lock value is the elected scheduler's unique owner identity.
+        Discover that owner from RQ's lock rather than assuming a global
+        scheduler name (which would let every process refresh one lock).
+        """
+
+        queue_name = self._settings.worker_queue_name
         try:
-            scheduler = RQScheduler.fetch(
-                self.scheduler_name(self._settings.worker_queue_name),
-                connection=self._redis,
-            )
+            owner = self._redis.get(RQScheduler.get_locking_key(queue_name))
+            if not owner:
+                return False
+            owner_name = owner.decode("utf-8") if isinstance(owner, bytes) else str(owner)
+            scheduler = RQScheduler.fetch(owner_name, connection=self._redis)
         except SchedulerNotFound:
             return False
         except Exception as exc:
@@ -142,7 +167,7 @@ class RedisWorkflowRunDispatcher:
             raise QueueDispatchError(
                 "Workflow ingestion scheduler status could not be verified"
             ) from exc
-        if self._settings.worker_queue_name not in scheduler._queue_names:
+        if queue_name not in scheduler._queue_names:
             return False
         heartbeat = scheduler.last_heartbeat
         if heartbeat is None:
@@ -234,6 +259,22 @@ class RedisWorkflowRunDispatcher:
             return inspection.job_id
         return None
 
+    def _promote_created_job(self, job: Job, queue: Queue) -> bool:
+        """Atomically enqueue one validated CREATED job iff absent from queue."""
+
+        script = self._redis.register_script(_PROMOTE_CREATED_JOB_SCRIPT)
+        result = script(
+            keys=[job.key, queue.key],
+            args=[
+                job.id,
+                "R",
+                JobStatus.CREATED.value,
+                JobStatus.QUEUED.value,
+                utcformat(datetime.now(UTC)),
+            ],
+        )
+        return result in {1, 2}
+
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
         inspection = self.inspect_workflow_run_job(
             workspace_id=workspace_id, workflow_run_id=workflow_run_id
@@ -264,20 +305,14 @@ class RedisWorkflowRunDispatcher:
             try:
                 existing_job = Job.fetch(job_id, connection=self._redis)
                 # unique=True would reject this already-persisted hash. The
-                # DB lease holder is the only caller, and inspection proved
-                # it is not currently a queue member, so enqueue this exact
-                # validated job object without creating a second job.
-                queue.enqueue_job(existing_job, unique=False)
-            except DuplicateJobError:
-                reconciled = self.find_existing_workflow_run_job(
-                    workspace_id=workspace_id, workflow_run_id=workflow_run_id
-                )
-                if reconciled is not None:
-                    return reconciled
-                raise QueueDispatchError(
-                    "Workflow ingestion job could not be promoted from created state",
-                    code="QUEUE_UNAVAILABLE",
-                ) from None
+                # Lua promotion is atomic at the Redis boundary: it enqueues
+                # this exact job only if still CREATED and absent from the
+                # queue list, so a stale DB lease holder cannot duplicate it.
+                if not self._promote_created_job(existing_job, queue):
+                    raise QueueDispatchError(
+                        "Workflow ingestion job could not be promoted from created state",
+                        code="QUEUE_UNAVAILABLE",
+                    )
             except QueueDispatchError:
                 raise
             except Exception as exc:
