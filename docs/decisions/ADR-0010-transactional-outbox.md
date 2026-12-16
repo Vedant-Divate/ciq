@@ -70,10 +70,14 @@ work, but periodic reconciliation remains necessary for canceled, failed or
 disappeared jobs whose callbacks do not run.
 
 Existing-job inspection is fail-closed. `CREATED` is usable only if the job
-is actually present in the expected queue's job list; otherwise a Lua-guarded
-Redis promotion atomically changes that exact validated job to queued and
-pushes it only if absent, so stale lease holders cannot duplicate the queue
-entry. `SCHEDULED` is usable only when the elected scheduler discovered from
+is actually present in the expected queue's job list; otherwise the already
+validated job is promoted by a Lua-guarded Redis operation that atomically
+transitions that exact job to `queued`, registers the queue in RQ's queue
+registry (`Queue.redis_queues_keys`, which `Queue.all()` reads) and pushes the
+job id only if absent. The check, status transition, registration and push are
+one Redis-side atomic operation, so concurrent or stale claimants cannot
+duplicate the queue entry, nor can they consume a job whose queue RQ cannot
+discover. `SCHEDULED` is usable only when the elected scheduler discovered from
 RQ's queue lock has a fresh heartbeat for the expected queue.
 `DEFERRED`, `READY_TO_ENQUEUE` and `RATE_LIMITED` are unsupported for CIQ
 jobs, and unknown statuses or inspection errors are never acknowledged as
@@ -135,7 +139,9 @@ leases, reconciliation of an existing deterministic Redis job, job-id and
 queue-origin conflicts, every terminal RQ status classification, status
 lookup failure failing closed, scheduler election with distinct owners,
 unexpected scheduler-child death and lock-expiry recovery, created-job
-promotion race after lease expiry, missing/stopped/canceled/failed queued-job
+promotion race after lease expiry, two claimants concurrently running the
+Lua promotion on one pre-promotion CREATED job, `Queue.all()` discovery of the
+queue after promotion, missing/stopped/canceled/failed queued-job
 reconciliation, two concurrent dispatchers and two concurrent reconcilers,
 coherent retryable and terminal status transitions, late-failure protection
 after worker claim, duplicate deliveries/attempts, replay, worker claim

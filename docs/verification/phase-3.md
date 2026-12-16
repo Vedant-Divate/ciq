@@ -130,8 +130,9 @@ Failure semantics:
 - Queued/started usable job: reconciliation clears its lease and leaves all
   rows untouched. A run already `fetching_metadata` is never rewound.
 - Job persisted as `CREATED` but absent from the queue: not acknowledged as
-  usable; the validated existing job is promoted through RQ's
-  `Queue.enqueue_job` under the dispatch/redispatch claim.
+  usable; the validated existing job is then promoted through the
+  Lua-guarded Redis operation (see ADR-0010) under the dispatch/redispatch
+  claim, not by creating a second RQ job.
 - Job `SCHEDULED`: usable only while the elected scheduler discovered from
   the RQ queue lock has a fresh heartbeat for the expected queue; otherwise
   it remains unpromoted and is retried later without a false queued
@@ -200,7 +201,7 @@ tests; GitHub HTTP otherwise mocked):
 
 ```text
 $ uv run pytest tests/integration/test_workflow_webhook_ingestion.py -q
-71 passed, 1 warning in 38.32s
+73 passed, 1 warning in 35.84s
 ```
 
 Full gate after the implementation and test slices (exact final run is
@@ -216,7 +217,7 @@ uv run ruff format --check .
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-257 passed, 7 warnings in 46.17s
+259 passed, 7 warnings in 41.72s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -229,7 +230,7 @@ pnpm -C frontend test -- --run
       Tests  19 passed (19)
 pnpm -C frontend build
 ✓ 1685 modules transformed.
-✓ built in 707ms
+✓ built in 441ms
 exit 0
 ```
 
@@ -280,7 +281,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Concurrent reconcilers | disposable-DB real transactions: one inspection/redispatch, one queue entry |
 | CREATED/scheduled classification | persisted-not-enqueued job promoted; scheduled accepted only with fresh scheduler heartbeat; deferred/ready/rate-limited unsupported |
 | Scheduler retry lifecycle | real scheduler promotes interval retry to claim; exhaustion dead-letters linked rows |
-| Lifecycle/security regressions | included in full 253-test run |
+| Lifecycle/security regressions | included in full suite run |
 
 ## Manual verification
 
@@ -369,7 +370,9 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Queued-job reconciliation | implemented/tested | missing redispatch; stopped/canceled/failed/finished dead-letter; usable untouched |
 | Existing-job fail-closed validation | implemented/tested | queue/task/args/status validation; lookup failure never queues |
 | Concurrent reconcilers | implemented/tested | disposable-DB lease race: one inspection/redispatch |
-| CREATED not falsely queued | implemented/tested | persisted job absent from queue is promoted through existing-job enqueue |
+| CREATED not falsely queued | implemented/tested | persisted job absent from queue is promoted by the atomic Lua promotion |
+| CREATED queue registration | implemented/tested | promotion registers the queue in RQ's `rq:queues` registry inside the same script; `Queue.all()` discovers it afterwards |
+| Concurrent Lua promotion | implemented/tested | barrier-released callers on one pre-promotion CREATED job: exactly one insertion, one `QUEUED` job, one worker claim |
 | Scheduled only with active scheduler | implemented/tested | elected-owner heartbeat required; promotion/outage/restart and unexpected-death recovery exercised |
 | Scheduler election/supervision | implemented/tested | unique owner per candidate; second candidate cannot acquire or release owner's lock; dead child replaced after expiry |
 | Created promotion race | implemented/tested | Lua-atomic promotion: stale claimant resumes with exactly one queue entry and one worker claim |
@@ -416,6 +419,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - `0a2fd5a` `fix(queue): fail closed on unusable RQ job states and run scheduler`
 - `264ac63` `docs(verification): record RQ scheduler and job-state corrections`
 - `4096b73` `fix(queue): elect unique scheduler owner and atomically promote created jobs`
-- This documentation commit (implementation report SHA is in the final report)
+- `9207f02` `fix(queue): register promoted queue in RQ registry`
+- This documentation commit
 
 Phase 4 has not been started.
