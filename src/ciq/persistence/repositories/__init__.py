@@ -787,6 +787,8 @@ class IngestionOutboxRepository:
                 status="pending",
                 job_id=None,
                 dispatch_attempts=0,
+                dispatch_lease_token=None,
+                dispatch_lease_expires_at=None,
                 processing_attempts=0,
                 last_error_code=None,
                 next_attempt_at=None,
@@ -854,14 +856,65 @@ class IngestionOutboxRepository:
         stmt = (
             select(IngestionOutbox)
             .where(
-                IngestionOutbox.status == "pending",
-                (IngestionOutbox.next_attempt_at.is_(None))
-                | (IngestionOutbox.next_attempt_at <= now),
+                (
+                    (IngestionOutbox.status == "pending")
+                    & (
+                        (IngestionOutbox.next_attempt_at.is_(None))
+                        | (IngestionOutbox.next_attempt_at <= now)
+                    )
+                )
+                | (
+                    (IngestionOutbox.status == "dispatching")
+                    & (IngestionOutbox.dispatch_lease_expires_at <= now)
+                ),
             )
             .order_by(IngestionOutbox.created_at, IngestionOutbox.id)
             .limit(limit)
         )
         return list(self._session.execute(stmt).scalars())
+
+    def list_due_for_update(
+        self,
+        *,
+        now,
+        limit: int = 50,
+        workspace_id: UUID | None = None,
+        outbox_id: UUID | None = None,
+    ) -> list[IngestionOutbox]:
+        """Lock due dispatch rows, skipping rows another dispatcher claimed."""
+
+        conditions = [
+            (
+                (IngestionOutbox.status == "pending")
+                & (
+                    (IngestionOutbox.next_attempt_at.is_(None))
+                    | (IngestionOutbox.next_attempt_at <= now)
+                )
+            )
+            | (
+                (IngestionOutbox.status == "dispatching")
+                & (IngestionOutbox.dispatch_lease_expires_at <= now)
+            )
+        ]
+        if workspace_id is not None:
+            conditions.append(IngestionOutbox.workspace_id == workspace_id)
+        if outbox_id is not None:
+            conditions.append(IngestionOutbox.id == outbox_id)
+        stmt = (
+            select(IngestionOutbox)
+            .where(*conditions)
+            .order_by(IngestionOutbox.created_at, IngestionOutbox.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(self._session.execute(stmt).scalars())
+
+    def get_by_id(self, *, workspace_id: UUID, outbox_id: UUID) -> IngestionOutbox | None:
+        stmt = select(IngestionOutbox).where(
+            IngestionOutbox.id == outbox_id,
+            IngestionOutbox.workspace_id == workspace_id,
+        )
+        return self._session.execute(stmt).scalar_one_or_none()
 
     def mark_queued(self, row: IngestionOutbox, *, job_id: str, attempts: int) -> IngestionOutbox:
         from ciq.domain.types import now_utc
@@ -869,6 +922,8 @@ class IngestionOutboxRepository:
         row.status = "queued"
         row.job_id = job_id
         row.dispatch_attempts = attempts
+        row.dispatch_lease_token = None
+        row.dispatch_lease_expires_at = None
         row.last_error_code = None
         row.next_attempt_at = None
         row.updated_at = now_utc()
@@ -889,6 +944,8 @@ class IngestionOutboxRepository:
 
         row.status = "dead_letter" if dead_letter else "pending"
         row.dispatch_attempts = attempts
+        row.dispatch_lease_token = None
+        row.dispatch_lease_expires_at = None
         row.last_error_code = error_code
         row.next_attempt_at = None if dead_letter else next_attempt_at
         row.updated_at = now_utc()
@@ -900,6 +957,8 @@ class IngestionOutboxRepository:
         from ciq.domain.types import now_utc
 
         row.processing_attempts += 1
+        row.dispatch_lease_token = None
+        row.dispatch_lease_expires_at = None
         row.updated_at = now_utc()
         self._session.add(row)
         self._session.flush()
@@ -911,6 +970,8 @@ class IngestionOutboxRepository:
         from ciq.domain.types import now_utc
 
         row.status = "dead_letter"
+        row.dispatch_lease_token = None
+        row.dispatch_lease_expires_at = None
         row.last_error_code = error_code
         row.next_attempt_at = None
         row.updated_at = now_utc()

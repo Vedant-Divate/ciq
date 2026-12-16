@@ -334,6 +334,10 @@ class IngestionOutbox(Base):
     status: Mapped[Str255] = mapped_column(String(255), default="pending", nullable=False)
     job_id: Mapped[OptionalStr]
     dispatch_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    dispatch_lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True
+    )
+    dispatch_lease_expires_at: Mapped[NullableUtcDateTime]
     processing_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error_code: Mapped[OptionalStr]
     next_attempt_at: Mapped[NullableUtcDateTime]
