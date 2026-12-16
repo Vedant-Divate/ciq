@@ -44,6 +44,17 @@ this slice.
   `CIQ_WEBHOOK_OUTBOX_POLL_INTERVAL_SECONDS` (default 5s), claims at most
   `CIQ_WEBHOOK_OUTBOX_BATCH_SIZE` (default 50) due pending or expired-lease
   rows, and sleeps between polls including after errors.
+- Worker runtime by platform (RQ 3.0.1): Windows uses `SimpleWorker`
+  (same-process execution, no `os.fork()`, no process isolation or enforced
+  death-penalty timeouts); POSIX uses `SpawnWorker` (`posix_spawn()` fresh
+  interpreter per job, preserving isolation/timeouts without forking the
+  multithreaded supervisor). The default fork-based `Worker` is not used.
+- Queued-job reconciliation: the recovery loop also leases `queued` outbox
+  rows and validates the deterministic Redis job by expected queue origin,
+  task, workspace/run arguments and explicit usable statuses. Missing jobs
+  are redispatched while the run is still `queued`; failed, stopped,
+  canceled and finished-unclaimed jobs dead-letter coherently; unknown
+  inspection results fail closed and are retried after lease expiry.
 - Worker claim (`src/ciq/workers/tasks.py`): validates UUID arguments,
   transitions `queued → fetching_metadata`, marks delivery/outbox
   `processing`, and returns. Duplicate execution is a no-op once claimed.
@@ -103,6 +114,15 @@ Failure semantics:
 - Dispatch attempts exhausted or deterministic job-ID conflict: one
   transaction sets outbox/delivery `dead_letter` and run `failed` (via
   `received → queued → failed` internally); no linked row remains queued.
+- Queued job missing in Redis: while the run is still `queued`, reconciliation
+  transforms its lease into a fresh dispatch claim (bounded by dispatch
+  attempts) and re-enqueues the same deterministic job.
+- Queued job stopped/canceled/failed, or finished without a worker claim:
+  terminal reconciliation dead-letters outbox, delivery and run. RQ's
+  `on_stopped` callback applies the same policy immediately; periodic
+  reconciliation also covers jobs canceled or removed without a callback.
+- Queued/started usable job: reconciliation clears its lease and leaves all
+  rows untouched. A run already `fetching_metadata` is never rewound.
 - Duplicate delivery: HTTP 202 `duplicate`; one run/outbox/job.
 - Same run/attempt, new delivery: HTTP 202 `duplicate` (`DUPLICATE_RUN`);
   second delivery row is retained, no second run/outbox/job.
@@ -164,7 +184,7 @@ tests; GitHub HTTP otherwise mocked):
 
 ```text
 $ uv run pytest tests/integration/test_workflow_webhook_ingestion.py -q
-38 passed, 1 warning in 15.99s
+59 passed, 1 warning in 9.69s
 ```
 
 Full gate after the implementation and test slices (exact final run is
@@ -180,7 +200,7 @@ uv run ruff format --check .
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-224 passed, 7 warnings in 28.94s
+245 passed, 7 warnings in 14.95s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -193,7 +213,7 @@ pnpm -C frontend test -- --run
       Tests  19 passed (19)
 pnpm -C frontend build
 ✓ 1685 modules transformed.
-✓ built in 556ms
+✓ built in 400ms
 exit 0
 ```
 
@@ -237,7 +257,11 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Late dispatch failure | cannot overwrite a worker-claimed fetching/processing run |
 | Worker retry | transient claim failure rolls back; retry claims once; duplicate claim no-op |
 | Dead letter | terminal callback marks run failed, delivery/outbox dead-letter |
-| Real Redis/RQ | dispatcher writes opaque UUID job; `SimpleWorker` claims seeded run |
+| Worker runtime selection | Windows→`SimpleWorker`, Linux/Darwin→`SpawnWorker`; selected worker burst-claims a real Redis job |
+| Queued-job reconciliation | missing job redispatched; queued/started untouched; stopped/canceled/failed/finished-unclaimed dead-lettered |
+| Existing-job validation | wrong queue/task/workspace/run rejected; `get_status()` failure fails closed; every terminal status classified |
+| DuplicateJobError | matching job reconciled with one Redis entry; missing job after duplicate error is unavailable, not queued |
+| Concurrent reconcilers | disposable-DB real transactions: one inspection/redispatch, one queue entry |
 | Lifecycle/security regressions | included in full 215-test run |
 
 ## Manual verification
@@ -248,8 +272,9 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   still requires a seeded active workspace/repository in the target database
   and the local webhook secret.
 - Database migration cycle was run on a disposable database, then dropped.
-- Real Redis dispatch and a real RQ `SimpleWorker` burst were exercised in
-  tests against local Redis DB 15.
+- Real Redis dispatch and a real RQ worker burst were exercised in tests
+  against local Redis DB 15 using the platform-selected worker factory
+  (`build_worker()`); on this Windows host that selects `SimpleWorker`.
 - The recovery loop itself was exercised with a stub service (success and
   exception iterations both wait the configured interval); the real claim,
   enqueue and reconciliation paths were exercised against PostgreSQL/Redis.
@@ -316,6 +341,10 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Exhausted dispatch states | implemented/tested | outbox/delivery dead-letter and run failed atomically |
 | Late dispatch failure after claim | implemented/tested | fetching/processing states preserved |
 | Worker retry safety | implemented/tested | rollback + idempotent claim |
+| Windows/POSIX worker selection | implemented/tested | Windows `SimpleWorker`, POSIX `SpawnWorker`; selected-worker burst test |
+| Queued-job reconciliation | implemented/tested | missing redispatch; stopped/canceled/failed/finished dead-letter; usable untouched |
+| Existing-job fail-closed validation | implemented/tested | queue/task/args/status validation; lookup failure never queues |
+| Concurrent reconcilers | implemented/tested | disposable-DB lease race: one inspection/redispatch |
 | Lifecycle regressions | implemented/tested | full suite |
 | Tenant/HMAC security regressions | implemented/tested | full suite |
 
@@ -327,6 +356,13 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   running worker deployment was performed.
 - The worker claims `fetching_metadata` but does not yet call GitHub. Phase 4
   must implement bounded metadata/log collection before any run may advance.
+- On Windows, `SimpleWorker` executes in-process: RQ job timeouts are not
+  process-enforced and a crashing job can terminate the worker process.
+  POSIX `SpawnWorker` preserves timeouts/isolation. Phase 4 must revisit
+  Windows execution before adding longer GitHub/log work.
+- A canceled/stopped deterministic job is terminal for CIQ once reconciled;
+  operators canceling a queued job should expect dead-letter state rather
+  than silent requeue. Missing jobs are redispatched only while unclaimed.
 - Unknown installations cannot be persisted because `webhook_deliveries` has a
   non-null workspace FK; they are acknowledged ignored without an orphan row.
 - Successful and other conclusions are recorded/queued; Phase 4 must apply
@@ -347,6 +383,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - `db3e7dc` `docs(verification): add Phase 3 first-slice gate`
 - `993249d` `feat(db): add durable outbox dispatch lease`
 - `291c9a6` `feat(queue): make outbox dispatch lease-safe and recoverable`
+- `30b1f4d` `feat(queue): reconcile queued jobs and select safe worker runtime`
 - This documentation commit (implementation report SHA is in the final report)
 
 Phase 4 has not been started.
