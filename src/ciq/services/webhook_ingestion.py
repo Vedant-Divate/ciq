@@ -423,12 +423,21 @@ class WebhookIngestionService:
         dispatcher = self._get_dispatcher()
         try:
             job_id: str | None = None
-            find_existing = getattr(dispatcher, "find_existing_workflow_run_job", None)
-            if callable(find_existing):
-                job_id = find_existing(
+            inspect_job = getattr(dispatcher, "inspect_workflow_run_job", None)
+            if callable(inspect_job):
+                inspection = inspect_job(
                     workspace_id=claim.workspace_id,
                     workflow_run_id=claim.workflow_run_id,
                 )
+                if inspection.classification in {"usable", "finished"}:
+                    job_id = inspection.job_id
+            else:
+                find_existing = getattr(dispatcher, "find_existing_workflow_run_job", None)
+                if callable(find_existing):
+                    job_id = find_existing(
+                        workspace_id=claim.workspace_id,
+                        workflow_run_id=claim.workflow_run_id,
+                    )
             if job_id is None:
                 job_id = dispatcher.enqueue_workflow_run(
                     workspace_id=claim.workspace_id,
@@ -563,15 +572,224 @@ class WebhookIngestionService:
             workflow_run_id=claim.workflow_run_id,
         )
 
-    def drain_pending_outbox(self, *, limit: int = 50) -> dict[str, int]:
-        """Claim and dispatch due pending or expired-lease rows in one batch."""
+    def _claim_reconciliations(self, *, limit: int = 50) -> list[_DispatchClaim]:
+        now = datetime.now(UTC)
+        lease_expires_at = now + timedelta(
+            seconds=max(1, self._settings.webhook_dispatch_lease_seconds)
+        )
+        claims: list[_DispatchClaim] = []
+        with unit_of_work() as uow:
+            rows = uow.ingestion_outbox.list_queued_for_update(now=now, limit=limit)
+            for row in rows:
+                token = uuid4()
+                row.dispatch_lease_token = token
+                row.dispatch_lease_expires_at = lease_expires_at
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                claims.append(
+                    _DispatchClaim(
+                        workspace_id=row.workspace_id,
+                        outbox_id=row.id,
+                        workflow_run_id=row.workflow_run_id,
+                        lease_token=token,
+                        attempts=row.dispatch_attempts,
+                    )
+                )
+            uow.session.flush()
+        return claims
 
+    def _acknowledge_reconciliation(
+        self,
+        claim: _DispatchClaim,
+        classification: str,
+    ) -> tuple[str, _DispatchClaim | None]:
+        """Apply one inspection result; return outcome and any redispatch claim."""
+
+        with unit_of_work() as uow:
+            row = uow.ingestion_outbox.get_by_id_for_update(
+                workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
+            )
+            if (
+                row is None
+                or row.status != "queued"
+                or row.dispatch_lease_token != claim.lease_token
+            ):
+                return "stale", None
+
+            run = uow.workflow_runs.get_by_id_for_update(
+                workspace_id=claim.workspace_id, run_id=claim.workflow_run_id
+            )
+            delivery = uow.webhook_deliveries.get_by_id_for_update(
+                workspace_id=claim.workspace_id,
+                delivery_pk=row.webhook_delivery_id,
+            )
+            if run is None or delivery is None:
+                return "stale", None
+
+            current = IngestionState(run.ingestion_status)
+            if current is IngestionState.FETCHING_METADATA:
+                row.status = "processing"
+                row.dispatch_lease_token = None
+                row.dispatch_lease_expires_at = None
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                uow.session.flush()
+                return "already_claimed", None
+            if current is IngestionState.FAILED:
+                self._mark_linked_dead_letter(
+                    uow, row, error_code="JOB_FAILED", run=run, delivery=delivery
+                )
+                return "dead_letter", None
+            if current is not IngestionState.QUEUED:
+                return "stale", None
+
+            if classification == "usable":
+                row.dispatch_lease_token = None
+                row.dispatch_lease_expires_at = None
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                uow.session.flush()
+                return "usable", None
+
+            if classification == "missing":
+                if claim.attempts >= max(1, self._settings.webhook_dispatch_max_attempts):
+                    self._mark_linked_dead_letter(
+                        uow,
+                        row,
+                        error_code="DISPATCH_EXHAUSTED",
+                        run=run,
+                        delivery=delivery,
+                    )
+                    return "dead_letter", None
+                attempts = claim.attempts + 1
+                row.status = "dispatching"
+                row.job_id = None
+                row.dispatch_attempts = attempts
+                row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
+                    seconds=max(1, self._settings.webhook_dispatch_lease_seconds)
+                )
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                uow.session.flush()
+                return "requeued", _DispatchClaim(
+                    workspace_id=claim.workspace_id,
+                    outbox_id=claim.outbox_id,
+                    workflow_run_id=claim.workflow_run_id,
+                    lease_token=claim.lease_token,
+                    attempts=attempts,
+                )
+
+            error_by_classification = {
+                "finished": "JOB_FINISHED_UNCLAIMED",
+                "failed": "JOB_FAILED",
+                "stopped": "JOB_STOPPED",
+                "canceled": "JOB_CANCELED",
+            }
+            error_code = error_by_classification.get(classification)
+            if error_code is not None:
+                self._mark_linked_dead_letter(
+                    uow, row, error_code=error_code, run=run, delivery=delivery
+                )
+                return "dead_letter", None
+
+            return "stale", None
+
+    def _acknowledge_reconciliation_unavailable(self, claim: _DispatchClaim) -> str:
+        delay = min(
+            self._settings.webhook_dispatch_retry_base_seconds * (2 ** max(0, claim.attempts - 1)),
+            self._settings.webhook_dispatch_retry_max_seconds,
+        )
+        with unit_of_work() as uow:
+            row = uow.ingestion_outbox.get_by_id_for_update(
+                workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
+            )
+            if (
+                row is None
+                or row.status != "queued"
+                or row.dispatch_lease_token != claim.lease_token
+            ):
+                return "stale"
+            row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
+                seconds=delay + secrets.randbelow(1000) / 1000
+            )
+            row.last_error_code = "QUEUE_UNAVAILABLE"
+            row.updated_at = now_utc()
+            uow.session.add(row)
+            uow.session.flush()
+            return "unavailable"
+
+    def reconcile_queued_outbox(self, *, limit: int = 50) -> dict[str, int]:
+        """Reconcile queued rows against their deterministic RQ jobs."""
+
+        claims = self._claim_reconciliations(limit=limit)
+        counts = {
+            "inspected": 0,
+            "usable": 0,
+            "requeued": 0,
+            "dispatched_queued": 0,
+            "dispatched_failed": 0,
+            "dead_letter": 0,
+            "unavailable": 0,
+            "stale": 0,
+        }
+        dispatcher = self._get_dispatcher()
+        inspect_job = getattr(dispatcher, "inspect_workflow_run_job", None)
+        for claim in claims:
+            counts["inspected"] += 1
+            try:
+                if not callable(inspect_job):
+                    raise QueueDispatchError("Queue job inspection is unavailable")
+                inspection = inspect_job(
+                    workspace_id=claim.workspace_id,
+                    workflow_run_id=claim.workflow_run_id,
+                )
+            except QueueDispatchError as exc:
+                if exc.code == "JOB_ID_CONFLICT":
+                    with unit_of_work() as uow:
+                        row = uow.ingestion_outbox.get_by_id_for_update(
+                            workspace_id=claim.workspace_id,
+                            outbox_id=claim.outbox_id,
+                        )
+                        if row is not None and row.dispatch_lease_token == claim.lease_token:
+                            self._mark_linked_dead_letter(uow, row, error_code="JOB_ID_CONFLICT")
+                    counts["dead_letter"] += 1
+                else:
+                    outcome = self._acknowledge_reconciliation_unavailable(claim)
+                    counts[outcome] = counts.get(outcome, 0) + 1
+                continue
+            except Exception:
+                outcome = self._acknowledge_reconciliation_unavailable(claim)
+                counts[outcome] = counts.get(outcome, 0) + 1
+                continue
+
+            outcome, redispatch = self._acknowledge_reconciliation(claim, inspection.classification)
+            if outcome == "usable":
+                counts["usable"] += 1
+            elif outcome == "dead_letter":
+                counts["dead_letter"] += 1
+            elif outcome == "requeued" and redispatch is not None:
+                counts["requeued"] += 1
+                if self._dispatch_claim(redispatch):
+                    counts["dispatched_queued"] += 1
+                else:
+                    counts["dispatched_failed"] += 1
+            else:
+                counts["stale"] += 1
+        _log_outcome("reconciliation_drained")
+        return counts
+
+    def drain_pending_outbox(self, *, limit: int = 50) -> dict[str, int]:
+        """Reconcile queued jobs, then claim and dispatch due pending rows."""
+
+        reconciled = self.reconcile_queued_outbox(limit=limit)
         claims, dead_lettered = self._claim_dispatches(limit=limit)
         counts = {
-            "attempted": len(claims),
-            "queued": 0,
-            "failed": 0,
-            "dead_letter": dead_lettered,
+            "attempted": reconciled["requeued"] + len(claims),
+            "queued": reconciled["dispatched_queued"],
+            "failed": reconciled["dispatched_failed"],
+            "dead_letter": reconciled["dead_letter"] + dead_lettered,
+            "reconciled_usable": reconciled["usable"],
+            "reconciled_unavailable": reconciled["unavailable"],
         }
         for claim in claims:
             if self._dispatch_claim(claim):

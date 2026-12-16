@@ -48,6 +48,34 @@ without another GitHub delivery or manual invocation. Concurrent dispatchers
 use `FOR UPDATE SKIP LOCKED` claiming plus the deterministic RQ job id as a
 second layer; only the lease holder enqueues.
 
+The same recovery loop reconciles `queued` outbox rows against Redis. A
+queued row is first claimed with the same lease mechanism (status remains
+`queued` during inspection), then the deterministic job is validated by
+expected queue origin, task, workspace/run arguments and an explicitly
+usable RQ status. Unknown inspection results fail closed and are retried
+later; they never acknowledge dispatch. Policies:
+
+- usable queued/started/deferred/scheduled/created/ready/rate-limited: leave
+  untouched;
+- missing while the run is still `queued`: transform the reconciliation
+  lease into a dispatch claim and re-enqueue the same deterministic job,
+  bounded by dispatch attempts;
+- failed/stopped/canceled or finished-but-unclaimed: dead-letter delivery,
+  outbox and run coherently;
+- job-id/task/argument/queue-origin conflict: dead-letter coherently;
+- run already `fetching_metadata`: stale reconciliation is ignored.
+
+RQ jobs also register an `on_stopped` callback that dead-letters stopped
+work, but periodic reconciliation remains necessary for canceled, failed or
+disappeared jobs whose callbacks do not run.
+
+Worker runtime by platform (RQ 3.0.1): Windows uses `SimpleWorker`, which
+never calls `os.fork()` but executes in-process (no process isolation and no
+enforced death-penalty timeouts). POSIX uses `SpawnWorker`, which spawns a
+fresh interpreter with `posix_spawn()` for each job, preserving isolation
+and timeouts without forking the multithreaded recovery supervisor. The
+default fork-based `Worker` is not used.
+
 Only rows marked `dead_letter` after the bounded dispatch-attempt limit stop
 being retried automatically. Queue jobs carry only opaque internal UUID
 arguments; no webhook payload, log content or credential is enqueued or
@@ -69,6 +97,13 @@ and outbox `dead_letter`, and records only a sanitized error code.
   status. A late failure after worker claim is ignored.
 - Dispatch lag is observable from outbox status/age and must be monitored
   operationally in later phases.
+- On Windows, `SimpleWorker` job timeouts are not process-enforced; the
+  current claim task is short and synchronous, but Phase 4 must revisit this
+  before adding longer GitHub/log work on Windows.
+- Canceled/stopped jobs are terminal for CIQ once reconciled; an operator
+  who cancels a job should expect the linked run to dead-letter rather than
+  silently requeue. Missing jobs are the exception and are safely redispatched
+  while the run is still queued.
 - The webhook response distinguishes durably accepted pending dispatch from
   confirmed queueing; neither is reported as fully processed.
 
@@ -76,8 +111,11 @@ and outbox `dead_letter`, and records only a sanitized error code.
 
 Integration and security tests cover PostgreSQL commit failure (no enqueue),
 Redis enqueue failure and recovery-loop polling, expired/active dispatch
-leases, reconciliation of an existing deterministic Redis job, job-id
-conflicts, two concurrent real dispatchers, coherent retryable and terminal
-status transitions, late-failure protection after worker claim, duplicate
-deliveries/attempts, replay, worker claim idempotency and terminal
-dead-letter marking.
+leases, reconciliation of an existing deterministic Redis job, job-id and
+queue-origin conflicts, every terminal RQ status classification, status
+lookup failure failing closed, missing/stopped/canceled/failed queued-job
+reconciliation, two concurrent dispatchers and two concurrent reconcilers,
+coherent retryable and terminal status transitions, late-failure protection
+after worker claim, duplicate deliveries/attempts, replay, worker claim
+idempotency, terminal dead-letter marking, and platform worker-class
+selection.

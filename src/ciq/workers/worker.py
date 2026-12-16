@@ -15,16 +15,23 @@ restart or a Redis outage without requiring another GitHub delivery. It
 sleeps between polls, including after errors, and stops when the stop event
 is set. The RQ worker itself remains responsible for job execution, bounded
 retries and the terminal dead-letter callback.
+
+Platform model (RQ 3.0.1): Windows uses ``SimpleWorker`` (same-process
+execution; no fork, but no process isolation or enforced death-penalty
+timeout). POSIX uses ``SpawnWorker`` (fresh interpreter per job via
+``posix_spawn``; preserves isolation/timeouts and is safe to start from a
+multithreaded supervisor because it never forks the supervisor).
 """
 
 from __future__ import annotations
 
 import logging
+import platform
 import threading
 from collections.abc import Callable
 
 from redis import Redis
-from rq import Queue, Worker
+from rq import Queue, SimpleWorker, SpawnWorker, Worker
 
 from ciq.config import get_settings
 from ciq.services.webhook_ingestion import WebhookIngestionService
@@ -32,11 +39,32 @@ from ciq.services.webhook_ingestion import WebhookIngestionService
 logger = logging.getLogger(__name__)
 
 
-def build_worker(connection: Redis | None = None) -> Worker:
+def select_worker_class(system_name: str | None = None) -> type[Worker]:
+    """Select an RQ worker that never forks from the recovery-thread process.
+
+    Windows has no ``fork`` execution model, so RQ's in-process
+    ``SimpleWorker`` is used (trading process isolation/timeout enforcement
+    for platform support). POSIX uses ``SpawnWorker``: each job runs in a
+    freshly spawned interpreter via ``posix_spawn`` rather than forking the
+    multithreaded supervisor, preserving process isolation and timeouts.
+    """
+
+    system = (system_name or platform.system()).lower()
+    if system.startswith("win"):
+        return SimpleWorker  # type: ignore[return-value]
+    return SpawnWorker
+
+
+def build_worker(
+    connection: Redis | None = None,
+    *,
+    worker_class: type[Worker] | None = None,
+) -> Worker:
     settings = get_settings()
     redis_client = connection or Redis.from_url(settings.redis_url, socket_connect_timeout=2)
     queue = Queue(settings.worker_queue_name, connection=redis_client)
-    return Worker([queue], connection=redis_client, name="ciq-workflow-ingestion")
+    selected = worker_class or select_worker_class()
+    return selected([queue], connection=redis_client, name="ciq-workflow-ingestion")
 
 
 def run_outbox_recovery_loop(

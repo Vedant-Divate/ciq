@@ -8,6 +8,7 @@ execution and its bounded-retry/dead-letter callbacks live in
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
@@ -23,6 +24,28 @@ logger = logging.getLogger(__name__)
 
 WORKFLOW_RUN_JOB_NAME = "ciq.workers.tasks.process_workflow_run"
 WORKFLOW_RUN_FAILURE_CALLBACK = "ciq.workers.tasks.mark_workflow_run_dead_letter"
+WORKFLOW_RUN_STOPPED_CALLBACK = "ciq.workers.tasks.mark_workflow_run_stopped"
+
+#: RQ statuses that prove Redis still holds a usable execution for this job.
+USABLE_JOB_STATUSES = frozenset(
+    {
+        JobStatus.CREATED,
+        JobStatus.QUEUED,
+        JobStatus.STARTED,
+        JobStatus.DEFERRED,
+        JobStatus.SCHEDULED,
+        JobStatus.READY_TO_ENQUEUE,
+        JobStatus.RATE_LIMITED,
+    }
+)
+TERMINAL_JOB_STATUSES = frozenset(
+    {
+        JobStatus.FINISHED,
+        JobStatus.FAILED,
+        JobStatus.STOPPED,
+        JobStatus.CANCELED,
+    }
+)
 
 
 class QueueDispatchError(RuntimeError):
@@ -31,6 +54,15 @@ class QueueDispatchError(RuntimeError):
     def __init__(self, message: str, *, code: str = "QUEUE_UNAVAILABLE") -> None:
         super().__init__(message)
         self.code = code
+
+
+@dataclass(frozen=True)
+class WorkflowRunJobInspection:
+    """Fail-closed classification of a deterministic RQ job."""
+
+    classification: str  # missing|usable|finished|failed|stopped|canceled
+    job_id: str
+    status: str | None = None
 
 
 class WorkflowRunDispatcher(Protocol):
@@ -43,6 +75,11 @@ class WorkflowRunDispatcher(Protocol):
         self, *, workspace_id: UUID, workflow_run_id: UUID
     ) -> str | None:
         """Return a matching accepted job id, or None if Redis has none."""
+
+    def inspect_workflow_run_job(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> WorkflowRunJobInspection:
+        """Classify the deterministic job without treating unknowns as usable."""
 
 
 def queue_available() -> bool:
@@ -75,14 +112,14 @@ class RedisWorkflowRunDispatcher:
     def _job_id(self, workflow_run_id: UUID) -> str:
         return f"workflow-run-{workflow_run_id}"
 
-    def find_existing_workflow_run_job(
+    def inspect_workflow_run_job(
         self, *, workspace_id: UUID, workflow_run_id: UUID
-    ) -> str | None:
+    ) -> WorkflowRunJobInspection:
         job_id = self._job_id(workflow_run_id)
         try:
             job = Job.fetch(job_id, connection=self._redis)
         except NoSuchJobError:
-            return None
+            return WorkflowRunJobInspection(classification="missing", job_id=job_id)
         except Exception as exc:
             logger.warning(
                 "workflow_ingestion_existing_job_lookup_failed error_type=%s",
@@ -92,21 +129,55 @@ class RedisWorkflowRunDispatcher:
                 "Existing workflow ingestion job could not be checked"
             ) from exc
 
-        if job.func_name != WORKFLOW_RUN_JOB_NAME or tuple(job.args or ()) != (
-            str(workspace_id),
-            str(workflow_run_id),
+        if (
+            job.origin != self._settings.worker_queue_name
+            or job.func_name != WORKFLOW_RUN_JOB_NAME
+            or tuple(job.args or ()) != (str(workspace_id), str(workflow_run_id))
         ):
             raise QueueDispatchError(
                 "Deterministic workflow ingestion job ID conflicts with another job",
                 code="JOB_ID_CONFLICT",
             )
+
         try:
             status = job.get_status()
-        except Exception:
-            status = None
-        if status in {JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED}:
-            return None
-        return str(job.id)
+        except Exception as exc:
+            logger.warning(
+                "workflow_ingestion_existing_job_status_failed error_type=%s",
+                type(exc).__name__,
+            )
+            raise QueueDispatchError(
+                "Existing workflow ingestion job status could not be verified"
+            ) from exc
+
+        status_value = status.value if isinstance(status, JobStatus) else str(status)
+        if status in USABLE_JOB_STATUSES:
+            classification = "usable"
+        elif status is JobStatus.FINISHED:
+            classification = "finished"
+        elif status is JobStatus.FAILED:
+            classification = "failed"
+        elif status is JobStatus.STOPPED:
+            classification = "stopped"
+        elif status is JobStatus.CANCELED:
+            classification = "canceled"
+        else:
+            raise QueueDispatchError("Existing workflow ingestion job has an unknown status")
+        return WorkflowRunJobInspection(
+            classification=classification,
+            job_id=str(job.id),
+            status=status_value,
+        )
+
+    def find_existing_workflow_run_job(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> str | None:
+        inspection = self.inspect_workflow_run_job(
+            workspace_id=workspace_id, workflow_run_id=workflow_run_id
+        )
+        if inspection.classification in {"usable", "finished"}:
+            return inspection.job_id
+        return None
 
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
         existing = self.find_existing_workflow_run_job(
@@ -130,6 +201,7 @@ class RedisWorkflowRunDispatcher:
                 failure_ttl=2_592_000,
                 retry=retry,
                 on_failure=Callback(WORKFLOW_RUN_FAILURE_CALLBACK),
+                on_stopped=Callback(WORKFLOW_RUN_STOPPED_CALLBACK),
                 meta={"workflow_run_id": str(workflow_run_id)},
                 unique=True,
             )

@@ -615,7 +615,9 @@ def test_worker_dead_letter_callback_marks_terminal_state(
 
 def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) -> None:
     from redis import Redis
-    from rq import Queue, SimpleWorker
+    from rq import Queue
+
+    from ciq.workers.worker import build_worker
 
     client, _, _dispatcher = ingestion_setup
     session = ciq_session_factory()
@@ -635,7 +637,7 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
             args=(str(workspace_id), str(run_id)),
             job_id=f"workflow-run-{run_id}",
         )
-        worker = SimpleWorker([queue], connection=redis_client)
+        worker = build_worker(connection=redis_client)
         worker.work(burst=True)
     finally:
         redis_client.flushdb()
@@ -645,6 +647,31 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     run = _only(session, WorkflowRun)
     assert run is not None and run.ingestion_status == "fetching_metadata"
     session.close()
+
+
+def test_worker_class_selection_is_platform_safe() -> None:
+    from rq import SimpleWorker, SpawnWorker
+
+    from ciq.workers.worker import select_worker_class
+
+    assert select_worker_class("Windows") is SimpleWorker
+    assert select_worker_class("Linux") is SpawnWorker
+    assert select_worker_class("Darwin") is SpawnWorker
+
+
+def test_build_worker_uses_simple_worker_on_windows(monkeypatch) -> None:
+    from redis import Redis
+    from rq import SimpleWorker
+
+    import ciq.workers.worker as worker_module
+
+    monkeypatch.setattr(worker_module.platform, "system", lambda: "Windows")
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    try:
+        worker = worker_module.build_worker(connection=redis_client)
+        assert isinstance(worker, SimpleWorker)
+    finally:
+        redis_client.close()
 
 
 def test_real_redis_dispatcher_enqueues_opaque_job() -> None:
@@ -668,6 +695,7 @@ def test_real_redis_dispatcher_enqueues_opaque_job() -> None:
         assert job.meta == {"workflow_run_id": str(run_id)}
         assert "payload" not in str(job.args).lower()
         assert queue.count == 1
+        assert job.stopped_callback is not None
     finally:
         redis_client.flushdb()
         redis_client.close()
@@ -1066,6 +1094,398 @@ def test_two_concurrent_dispatchers_do_not_double_enqueue(monkeypatch) -> None:
         outbox = _only(check_session, IngestionOutbox)
         assert outbox.status == "queued"
         assert outbox.dispatch_attempts == 1
+        check_session.close()
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+        engine.dispose()
+        admin_engine = create_engine(
+            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+            isolation_level="AUTOCOMMIT",
+        )
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": db_name},
+            )
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        admin_engine.dispose()
+
+
+def _real_service(redis_client) -> WebhookIngestionService:
+    return WebhookIngestionService(dispatcher=RedisWorkflowRunDispatcher(redis_client=redis_client))
+
+
+def _accepted_queued(ciq_session_factory, ingestion_setup):
+    client, _, _ = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    return workspace_id, UUID(response.json()["workflow_run_id"])
+
+
+def test_missing_queued_job_is_requeued_by_reconciliation(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        counts = _real_service(redis_client).reconcile_queued_outbox()
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert counts["requeued"] == 1
+        assert counts["dispatched_queued"] == 1
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    assert outbox.status == "queued"
+    assert outbox.dispatch_attempts == 2
+    assert outbox.workflow_run_id == run_id
+    assert outbox.workspace_id == workspace_id
+    session.close()
+
+
+def test_valid_queued_and_started_jobs_remain_untouched(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        dispatcher.enqueue_workflow_run(workspace_id=workspace_id, workflow_run_id=run_id)
+        for status in (JobStatus.QUEUED, JobStatus.STARTED):
+            queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+            job = queue.jobs[0]
+            job.set_status(status)
+            counts = _real_service(redis_client).reconcile_queued_outbox()
+            assert counts["usable"] == 1
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    assert _only(session, WorkflowRun).ingestion_status == "queued"
+    assert _only(session, IngestionOutbox).status == "queued"
+    session.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "error_code"),
+    [
+        ("stopped", "JOB_STOPPED"),
+        ("canceled", "JOB_CANCELED"),
+        ("failed", "JOB_FAILED"),
+        ("finished", "JOB_FINISHED_UNCLAIMED"),
+    ],
+)
+def test_terminal_queued_job_reconciliation_dead_letters_linked_rows(
+    ciq_session_factory, ingestion_setup, status, error_code
+) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        job.set_status(JobStatus(status))
+        counts = _real_service(redis_client).reconcile_queued_outbox()
+        assert counts["dead_letter"] == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    assert outbox.status == "dead_letter"
+    assert outbox.last_error_code == error_code
+    assert _only(session, WebhookDelivery).status == "dead_letter"
+    assert _only(session, WorkflowRun).ingestion_status == "failed"
+    session.close()
+
+
+def test_stopped_callback_dead_letters_linked_rows(ciq_session_factory, ingestion_setup) -> None:
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+
+    class FakeJob:
+        args = (str(workspace_id), str(run_id))
+
+    worker_tasks.mark_workflow_run_stopped(FakeJob(), None)
+
+    session = ciq_session_factory()
+    assert _only(session, IngestionOutbox).status == "dead_letter"
+    assert _only(session, IngestionOutbox).last_error_code == "JOB_STOPPED"
+    assert _only(session, WorkflowRun).ingestion_status == "failed"
+    session.close()
+
+
+def test_wrong_queue_origin_is_rejected_and_dead_lettered(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        other_queue = Queue("other-queue", connection=redis_client)
+        other_queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        counts = _real_service(redis_client).reconcile_queued_outbox()
+        assert counts["dead_letter"] == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    assert _only(session, IngestionOutbox).last_error_code == "JOB_ID_CONFLICT"
+    assert _only(session, WorkflowRun).ingestion_status == "failed"
+    session.close()
+
+
+def test_status_lookup_failure_fails_closed_without_queueing(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    from redis import Redis
+    from rq.job import Job
+
+    from ciq.workers.queue import QueueDispatchError
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        dispatcher.enqueue_workflow_run(workspace_id=workspace_id, workflow_run_id=run_id)
+
+        def broken_status(self):
+            raise RuntimeError("redis inspection unavailable")
+
+        monkeypatch.setattr(Job, "get_status", broken_status)
+        with pytest.raises(QueueDispatchError):
+            dispatcher.inspect_workflow_run_job(workspace_id=workspace_id, workflow_run_id=run_id)
+        with pytest.raises(QueueDispatchError):
+            dispatcher.find_existing_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=run_id
+            )
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    # The DB row was already queued from the first accepted dispatch; the
+    # failed inspection must not rewrite it to a new terminal state itself.
+    assert _only(session, IngestionOutbox).status == "queued"
+    session.close()
+
+
+@pytest.mark.parametrize(
+    ("arg_overrides", "expected"),
+    [
+        ({"func_name": "os.getpid"}, "conflict"),
+        ({"workspace": UUID(int=999)}, "conflict"),
+        ({"run": UUID(int=999)}, "conflict"),
+    ],
+)
+def test_existing_job_validation_rejects_mismatches(arg_overrides, expected) -> None:
+    from redis import Redis
+    from rq import Queue
+
+    from ciq.workers.queue import QueueDispatchError
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        func = arg_overrides.get("func_name", "ciq.workers.tasks.process_workflow_run")
+        ws = arg_overrides.get("workspace", workspace_id)
+        run = arg_overrides.get("run", run_id)
+        queue.enqueue(func, args=(str(ws), str(run)), job_id=f"workflow-run-{run_id}")
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        with pytest.raises(QueueDispatchError) as excinfo:
+            dispatcher.inspect_workflow_run_job(workspace_id=workspace_id, workflow_run_id=run_id)
+        assert excinfo.value.code == "JOB_ID_CONFLICT"
+        assert expected == "conflict"
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+@pytest.mark.parametrize("status_name", ["finished", "failed", "stopped", "canceled"])
+def test_dispatcher_classifies_every_terminal_status(status_name) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        job.set_status(JobStatus(status_name))
+        inspection = RedisWorkflowRunDispatcher(redis_client=redis_client).inspect_workflow_run_job(
+            workspace_id=workspace_id, workflow_run_id=run_id
+        )
+        assert inspection.classification == status_name
+        assert inspection.status == status_name
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_duplicate_job_error_reconciles_matching_existing_job() -> None:
+    from redis import Redis
+    from rq import Queue
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        first = dispatcher.enqueue_workflow_run(workspace_id=workspace_id, workflow_run_id=run_id)
+        second = dispatcher.enqueue_workflow_run(workspace_id=workspace_id, workflow_run_id=run_id)
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert first == second
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_duplicate_job_error_with_missing_job_is_unavailable(monkeypatch) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.exceptions import DuplicateJobError
+
+    from ciq.workers.queue import QueueDispatchError
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+
+        def duplicate_enqueue(self, *args, **kwargs):
+            raise DuplicateJobError("exists")
+
+        monkeypatch.setattr(Queue, "enqueue", duplicate_enqueue)
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        with pytest.raises(QueueDispatchError) as excinfo:
+            dispatcher.enqueue_workflow_run(workspace_id=UUID(int=1), workflow_run_id=UUID(int=2))
+        assert excinfo.value.code == "QUEUE_UNAVAILABLE"
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None:
+    """Two real transactions race one queued row; only one inspects/redispatches."""
+
+    import time
+
+    from redis import Redis
+    from rq import Queue
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    import ciq.persistence.uow as uow_module
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+    from ciq.persistence.models import Base
+
+    db_name = "ciq_phase3_reconcile_race"
+    admin_engine = create_engine(
+        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+        isolation_level="AUTOCOMMIT",
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    admin_engine.dispose()
+
+    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        seed_session = maker()
+        workspace_id, _ = _seed_workspace(seed_session)
+        seed_session.close()
+
+        seed_service = WebhookIngestionService(dispatcher=FakeDispatcher())
+        receipt = seed_service.receive_completed(
+            event=parse_workflow_run_completed(_payload()),
+            delivery_id="delivery-reconcile-race",
+            payload_sha256="d" * 64,
+        )
+        assert receipt.outbox_id is not None
+        assert seed_service.dispatch_outbox(workspace_id=workspace_id, outbox_id=receipt.outbox_id)
+
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+
+        class SlowInspectDispatcher:
+            def inspect_workflow_run_job(self, **kwargs):
+                time.sleep(0.35)
+                return real_dispatcher.inspect_workflow_run_job(**kwargs)
+
+            def enqueue_workflow_run(self, **kwargs):
+                return real_dispatcher.enqueue_workflow_run(**kwargs)
+
+        barrier = Barrier(2)
+
+        def reconcile_once() -> int:
+            service = WebhookIngestionService(dispatcher=SlowInspectDispatcher())
+            barrier.wait(timeout=10)
+            return service.reconcile_queued_outbox()["inspected"]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            inspected = list(executor.map(lambda _: reconcile_once(), range(2)))
+
+        assert sorted(inspected) == [0, 1]
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert queue.count == 1
+
+        check_session = maker()
+        outbox = _only(check_session, IngestionOutbox)
+        assert outbox.status == "queued"
+        assert outbox.dispatch_attempts == 2
         check_session.close()
     finally:
         redis_client.flushdb()

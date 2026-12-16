@@ -909,6 +909,22 @@ class IngestionOutboxRepository:
         )
         return list(self._session.execute(stmt).scalars())
 
+    def list_queued_for_update(self, *, now, limit: int = 50) -> list[IngestionOutbox]:
+        """Lock queued rows whose reconciliation lease is absent or expired."""
+
+        stmt = (
+            select(IngestionOutbox)
+            .where(
+                IngestionOutbox.status == "queued",
+                (IngestionOutbox.dispatch_lease_token.is_(None))
+                | (IngestionOutbox.dispatch_lease_expires_at <= now),
+            )
+            .order_by(IngestionOutbox.created_at, IngestionOutbox.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(self._session.execute(stmt).scalars())
+
     def get_by_id(self, *, workspace_id: UUID, outbox_id: UUID) -> IngestionOutbox | None:
         stmt = select(IngestionOutbox).where(
             IngestionOutbox.id == outbox_id,
