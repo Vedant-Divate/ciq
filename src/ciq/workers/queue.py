@@ -14,6 +14,8 @@ from uuid import UUID
 from redis import Redis
 from rq import Queue, Retry
 from rq.callbacks import Callback
+from rq.exceptions import DuplicateJobError, NoSuchJobError
+from rq.job import Job, JobStatus
 
 from ciq.config import get_settings
 
@@ -36,6 +38,11 @@ class WorkflowRunDispatcher(Protocol):
 
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
         """Return the queue job id, or raise without accepting the job."""
+
+    def find_existing_workflow_run_job(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> str | None:
+        """Return a matching accepted job id, or None if Redis has none."""
 
 
 def queue_available() -> bool:
@@ -65,8 +72,49 @@ class RedisWorkflowRunDispatcher:
         if self._owns_client:
             self._redis.close()
 
+    def _job_id(self, workflow_run_id: UUID) -> str:
+        return f"workflow-run-{workflow_run_id}"
+
+    def find_existing_workflow_run_job(
+        self, *, workspace_id: UUID, workflow_run_id: UUID
+    ) -> str | None:
+        job_id = self._job_id(workflow_run_id)
+        try:
+            job = Job.fetch(job_id, connection=self._redis)
+        except NoSuchJobError:
+            return None
+        except Exception as exc:
+            logger.warning(
+                "workflow_ingestion_existing_job_lookup_failed error_type=%s",
+                type(exc).__name__,
+            )
+            raise QueueDispatchError(
+                "Existing workflow ingestion job could not be checked"
+            ) from exc
+
+        if job.func_name != WORKFLOW_RUN_JOB_NAME or tuple(job.args or ()) != (
+            str(workspace_id),
+            str(workflow_run_id),
+        ):
+            raise QueueDispatchError(
+                "Deterministic workflow ingestion job ID conflicts with another job",
+                code="JOB_ID_CONFLICT",
+            )
+        try:
+            status = job.get_status()
+        except Exception:
+            status = None
+        if status in {JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED}:
+            return None
+        return str(job.id)
+
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
-        job_id = f"workflow-run-{workflow_run_id}"
+        existing = self.find_existing_workflow_run_job(
+            workspace_id=workspace_id, workflow_run_id=workflow_run_id
+        )
+        if existing is not None:
+            return existing
+        job_id = self._job_id(workflow_run_id)
         retry = Retry(
             max=self._settings.worker_max_retries,
             interval=self._retry_intervals(),
@@ -83,7 +131,20 @@ class RedisWorkflowRunDispatcher:
                 retry=retry,
                 on_failure=Callback(WORKFLOW_RUN_FAILURE_CALLBACK),
                 meta={"workflow_run_id": str(workflow_run_id)},
+                unique=True,
             )
+        except DuplicateJobError:
+            existing = self.find_existing_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=workflow_run_id
+            )
+            if existing is not None:
+                return existing
+            raise QueueDispatchError(
+                "Workflow ingestion job ID already exists with an unusable status",
+                code="QUEUE_UNAVAILABLE",
+            ) from None
+        except QueueDispatchError:
+            raise
         except Exception as exc:
             # Never include Redis URLs, payloads or job arguments in logs.
             logger.warning("workflow_ingestion_dispatch_failed error_type=%s", type(exc).__name__)

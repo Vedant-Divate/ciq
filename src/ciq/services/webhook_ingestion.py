@@ -12,7 +12,7 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
 
@@ -33,6 +33,15 @@ _ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 class WebhookIngestionUnavailable(RuntimeError):
     """The event could not be durably accepted in PostgreSQL."""
+
+
+@dataclass(frozen=True)
+class _DispatchClaim:
+    workspace_id: UUID
+    outbox_id: UUID
+    workflow_run_id: UUID
+    lease_token: UUID
+    attempts: int
 
 
 @dataclass(frozen=True)
@@ -194,7 +203,7 @@ class WebhookIngestionService:
             event_name="workflow_run",
             action="completed",
             payload_sha256=payload_sha256,
-            status="queued",
+            status="received",
         )
         if not created:
             return self._duplicate_receipt(uow, delivery)
@@ -234,7 +243,6 @@ class WebhookIngestionService:
                 outbox_id=outbox.id if outbox else None,
             )
 
-        uow.workflow_runs.update_ingestion_status(run, str(IngestionState.QUEUED))
         outbox, outbox_created = uow.ingestion_outbox.create_if_absent(
             workspace_id=workspace.id,
             repository_id=repository.id,
@@ -256,7 +264,7 @@ class WebhookIngestionService:
             )
 
         return WorkflowIngestionReceipt(
-            outcome="queued",
+            outcome="accepted",
             workspace_id=workspace.id,
             repository_id=repository.id,
             workflow_run_id=run.id,
@@ -316,96 +324,257 @@ class WebhookIngestionService:
             self._dispatcher = RedisWorkflowRunDispatcher()
         return self._dispatcher
 
-    def dispatch_outbox(self, *, workspace_id: UUID, outbox_id: UUID) -> bool:
-        """Attempt one pending outbox row; return True when Redis accepted it."""
+    def _mark_linked_dead_letter(
+        self,
+        uow,
+        outbox,
+        *,
+        error_code: str,
+        run=None,
+        delivery=None,
+    ) -> None:
+        """Transition outbox/run/delivery consistently. Caller holds locks."""
 
+        if run is None:
+            run = uow.workflow_runs.get_by_id_for_update(
+                workspace_id=outbox.workspace_id, run_id=outbox.workflow_run_id
+            )
+        if delivery is None:
+            delivery = uow.webhook_deliveries.get_by_id_for_update(
+                workspace_id=outbox.workspace_id,
+                delivery_pk=outbox.webhook_delivery_id,
+            )
+        if run is not None:
+            current = IngestionState(run.ingestion_status)
+            if current is IngestionState.RECEIVED:
+                uow.workflow_runs.update_ingestion_status(run, str(IngestionState.QUEUED))
+                current = IngestionState.QUEUED
+            if current in {IngestionState.QUEUED, IngestionState.FETCHING_METADATA}:
+                uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
+        if delivery is not None:
+            uow.webhook_deliveries.update_status(
+                delivery, status="dead_letter", error_code=_safe_error_code(error_code)
+            )
+        uow.ingestion_outbox.mark_dead_letter(outbox, error_code=_safe_error_code(error_code))
+
+    def _claim_dispatches(
+        self,
+        *,
+        workspace_id: UUID | None = None,
+        outbox_id: UUID | None = None,
+        limit: int = 50,
+    ) -> tuple[list[_DispatchClaim], int]:
+        """Durably claim due rows; no Redis I/O happens while locks are held."""
+
+        now = datetime.now(UTC)
+        lease_expires_at = now + timedelta(
+            seconds=max(1, self._settings.webhook_dispatch_lease_seconds)
+        )
+        max_attempts = max(1, self._settings.webhook_dispatch_max_attempts)
+        claims: list[_DispatchClaim] = []
+        dead_lettered = 0
         with unit_of_work() as uow:
-            row = uow.ingestion_outbox.get_by_id_for_update(
-                workspace_id=workspace_id, outbox_id=outbox_id
-            )
-            if row is None:
-                _log_outcome("dispatch_missing")
-                return False
-            if row.status == "queued":
-                _log_outcome("dispatch_already_queued", workflow_run_id=row.workflow_run_id)
-                return True
-            if row.status != "pending":
-                _log_outcome("dispatch_not_pending", workflow_run_id=row.workflow_run_id)
-                return False
-            attempts = row.dispatch_attempts + 1
-            row.dispatch_attempts = attempts
-            row.updated_at = now_utc()
-            uow.session.add(row)
-            uow.session.flush()
-            workflow_run_id = row.workflow_run_id
-
-        try:
-            job_id = self._get_dispatcher().enqueue_workflow_run(
-                workspace_id=workspace_id,
-                workflow_run_id=workflow_run_id,
-            )
-        except Exception as exc:  # queue errors are sanitized below
-            code = exc.code if isinstance(exc, QueueDispatchError) else "QUEUE_UNAVAILABLE"
-            self._record_dispatch_failure(
+            rows = uow.ingestion_outbox.list_due_for_update(
+                now=now,
+                limit=limit,
                 workspace_id=workspace_id,
                 outbox_id=outbox_id,
-                attempts=attempts,
-                error_code=_safe_error_code(code),
             )
-            _log_outcome("dispatch_failed", workflow_run_id=workflow_run_id)
+            for row in rows:
+                if row.dispatch_attempts >= max_attempts:
+                    self._mark_linked_dead_letter(uow, row, error_code="DISPATCH_EXHAUSTED")
+                    dead_lettered += 1
+                    continue
+                token = uuid4()
+                row.status = "dispatching"
+                row.dispatch_attempts += 1
+                row.dispatch_lease_token = token
+                row.dispatch_lease_expires_at = lease_expires_at
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                claims.append(
+                    _DispatchClaim(
+                        workspace_id=row.workspace_id,
+                        outbox_id=row.id,
+                        workflow_run_id=row.workflow_run_id,
+                        lease_token=token,
+                        attempts=row.dispatch_attempts,
+                    )
+                )
+            uow.session.flush()
+        return claims, dead_lettered
+
+    def dispatch_outbox(self, *, workspace_id: UUID, outbox_id: UUID) -> bool:
+        """Claim and dispatch one outbox row if it is due and unclaimed."""
+
+        claims, _dead_lettered = self._claim_dispatches(
+            workspace_id=workspace_id, outbox_id=outbox_id, limit=1
+        )
+        if not claims:
+            with unit_of_work() as uow:
+                row = uow.ingestion_outbox.get_by_id(workspace_id=workspace_id, outbox_id=outbox_id)
+                if row is not None and row.status in {"queued", "processing"}:
+                    return True
+            _log_outcome("dispatch_not_claimable")
+            return False
+        return self._dispatch_claim(claims[0])
+
+    def _dispatch_claim(self, claim: _DispatchClaim) -> bool:
+        dispatcher = self._get_dispatcher()
+        try:
+            job_id: str | None = None
+            find_existing = getattr(dispatcher, "find_existing_workflow_run_job", None)
+            if callable(find_existing):
+                job_id = find_existing(
+                    workspace_id=claim.workspace_id,
+                    workflow_run_id=claim.workflow_run_id,
+                )
+            if job_id is None:
+                job_id = dispatcher.enqueue_workflow_run(
+                    workspace_id=claim.workspace_id,
+                    workflow_run_id=claim.workflow_run_id,
+                )
+        except Exception as exc:  # queue errors are sanitized below
+            code = exc.code if isinstance(exc, QueueDispatchError) else "QUEUE_UNAVAILABLE"
+            safe_code = _safe_error_code(code)
+            self._record_dispatch_failure(
+                claim,
+                error_code=safe_code,
+                force_dead_letter=safe_code == "JOB_ID_CONFLICT",
+            )
+            _log_outcome("dispatch_failed", workflow_run_id=claim.workflow_run_id)
             return False
 
+        accepted = self._record_dispatch_success(claim, job_id=job_id)
+        _log_outcome(
+            "dispatch_queued" if accepted else "dispatch_ack_stale",
+            workflow_run_id=claim.workflow_run_id,
+        )
+        return accepted
+
+    def _record_dispatch_success(self, claim: _DispatchClaim, *, job_id: str) -> bool:
         with unit_of_work() as uow:
             row = uow.ingestion_outbox.get_by_id_for_update(
-                workspace_id=workspace_id, outbox_id=outbox_id
+                workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
             )
-            if row is not None and row.status == "pending":
-                uow.ingestion_outbox.mark_queued(row, job_id=job_id, attempts=attempts)
-        _log_outcome("dispatch_queued", workflow_run_id=workflow_run_id)
-        return True
+            if row is None:
+                return False
+            if row.status in {"queued", "processing"}:
+                return True
+            if row.status != "dispatching" or row.dispatch_lease_token != claim.lease_token:
+                return False
+
+            run = uow.workflow_runs.get_by_id_for_update(
+                workspace_id=claim.workspace_id, run_id=claim.workflow_run_id
+            )
+            delivery = uow.webhook_deliveries.get_by_id_for_update(
+                workspace_id=claim.workspace_id,
+                delivery_pk=row.webhook_delivery_id,
+            )
+            if run is None or delivery is None:
+                return False
+            current = IngestionState(run.ingestion_status)
+            if current is IngestionState.FETCHING_METADATA:
+                row.status = "processing"
+                row.dispatch_lease_token = None
+                row.dispatch_lease_expires_at = None
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                uow.session.flush()
+                return True
+            if current is IngestionState.RECEIVED:
+                uow.workflow_runs.update_ingestion_status(run, str(IngestionState.QUEUED))
+            elif current is not IngestionState.QUEUED:
+                return False
+            if delivery.status == "received":
+                uow.webhook_deliveries.update_status(delivery, status="queued")
+            uow.ingestion_outbox.mark_queued(row, job_id=job_id, attempts=claim.attempts)
+            return True
 
     def _record_dispatch_failure(
         self,
+        claim: _DispatchClaim,
         *,
-        workspace_id: UUID,
-        outbox_id: UUID,
-        attempts: int,
         error_code: str,
+        force_dead_letter: bool = False,
     ) -> None:
-        dead_letter = attempts >= max(1, self._settings.webhook_dispatch_max_attempts)
+        safe_code = _safe_error_code(error_code)
+        dead_letter = force_dead_letter or claim.attempts >= max(
+            1, self._settings.webhook_dispatch_max_attempts
+        )
         delay = min(
-            self._settings.webhook_dispatch_retry_base_seconds * (2 ** max(0, attempts - 1)),
+            self._settings.webhook_dispatch_retry_base_seconds * (2 ** max(0, claim.attempts - 1)),
             self._settings.webhook_dispatch_retry_max_seconds,
         )
         next_attempt = datetime.now(UTC) + timedelta(seconds=delay + secrets.randbelow(1000) / 1000)
         with unit_of_work() as uow:
             row = uow.ingestion_outbox.get_by_id_for_update(
-                workspace_id=workspace_id, outbox_id=outbox_id
+                workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
             )
-            if row is not None and row.status == "pending":
+            if row is None:
+                return
+            if row.status == "processing":
+                _log_outcome(
+                    "dispatch_failure_after_worker_claim",
+                    workflow_run_id=claim.workflow_run_id,
+                )
+                return
+            if row.status != "dispatching" or row.dispatch_lease_token != claim.lease_token:
+                _log_outcome(
+                    "dispatch_failure_stale_lease",
+                    workflow_run_id=claim.workflow_run_id,
+                )
+                return
+
+            run = uow.workflow_runs.get_by_id_for_update(
+                workspace_id=claim.workspace_id, run_id=claim.workflow_run_id
+            )
+            delivery = uow.webhook_deliveries.get_by_id_for_update(
+                workspace_id=claim.workspace_id,
+                delivery_pk=row.webhook_delivery_id,
+            )
+            if run is not None and IngestionState(run.ingestion_status) is (
+                IngestionState.FETCHING_METADATA
+            ):
+                _log_outcome(
+                    "dispatch_failure_after_worker_claim",
+                    workflow_run_id=claim.workflow_run_id,
+                )
+                return
+
+            if dead_letter:
+                self._mark_linked_dead_letter(
+                    uow,
+                    row,
+                    error_code=safe_code,
+                    run=run,
+                    delivery=delivery,
+                )
+            else:
                 uow.ingestion_outbox.mark_dispatch_failed(
                     row,
-                    attempts=attempts,
-                    error_code=error_code,
+                    attempts=claim.attempts,
+                    error_code=safe_code,
                     next_attempt_at=next_attempt,
-                    dead_letter=dead_letter,
+                    dead_letter=False,
                 )
-        if dead_letter:
-            _log_outcome("dispatch_dead_letter")
+        _log_outcome(
+            "dispatch_dead_letter" if dead_letter else "dispatch_pending",
+            workflow_run_id=claim.workflow_run_id,
+        )
 
     def drain_pending_outbox(self, *, limit: int = 50) -> dict[str, int]:
-        """Dispatch due pending rows; safe to call after Redis recovery."""
+        """Claim and dispatch due pending or expired-lease rows in one batch."""
 
-        now = datetime.now(UTC)
-        with unit_of_work() as uow:
-            candidates = [
-                (row.workspace_id, row.id)
-                for row in uow.ingestion_outbox.list_pending(now=now, limit=limit)
-            ]
-        counts = {"attempted": 0, "queued": 0, "failed": 0}
-        for workspace_id, outbox_id in candidates:
-            counts["attempted"] += 1
-            if self.dispatch_outbox(workspace_id=workspace_id, outbox_id=outbox_id):
+        claims, dead_lettered = self._claim_dispatches(limit=limit)
+        counts = {
+            "attempted": len(claims),
+            "queued": 0,
+            "failed": 0,
+            "dead_letter": dead_lettered,
+        }
+        for claim in claims:
+            if self._dispatch_claim(claim):
                 counts["queued"] += 1
             else:
                 counts["failed"] += 1
@@ -424,16 +593,18 @@ class WebhookIngestionService:
             raise ValueError("Invalid workflow ingestion job arguments") from exc
 
         with unit_of_work() as uow:
-            run = uow.workflow_runs.get_by_id_for_update(
-                workspace_id=workspace_uuid, run_id=run_uuid
-            )
-            if run is None:
-                raise LookupError("Workflow run not found")
+            # Lock order is outbox → run → delivery across dispatch and worker
+            # paths, preventing deadlocks between those transactions.
             outbox = uow.ingestion_outbox.get_by_workflow_run_for_update(
                 workspace_id=workspace_uuid, workflow_run_id=run_uuid
             )
             if outbox is None:
                 raise LookupError("Workflow ingestion outbox row not found")
+            run = uow.workflow_runs.get_by_id_for_update(
+                workspace_id=workspace_uuid, run_id=run_uuid
+            )
+            if run is None:
+                raise LookupError("Workflow run not found")
             delivery = uow.webhook_deliveries.get_by_id_for_update(
                 workspace_id=workspace_uuid, delivery_pk=outbox.webhook_delivery_id
             )
@@ -472,36 +643,39 @@ class WebhookIngestionService:
 
         safe_code = _safe_error_code(error_code)
         with unit_of_work() as uow:
+            outbox = uow.ingestion_outbox.get_by_workflow_run_for_update(
+                workspace_id=workspace_uuid, workflow_run_id=run_uuid
+            )
             run = uow.workflow_runs.get_by_id_for_update(
                 workspace_id=workspace_uuid, run_id=run_uuid
             )
             if run is None:
                 return
-            outbox = uow.ingestion_outbox.get_by_workflow_run_for_update(
-                workspace_id=workspace_uuid, workflow_run_id=run_uuid
-            )
             delivery = None
             if outbox is not None:
                 delivery = uow.webhook_deliveries.get_by_id_for_update(
                     workspace_id=workspace_uuid, delivery_pk=outbox.webhook_delivery_id
                 )
-
-            current = IngestionState(run.ingestion_status)
-            if current is IngestionState.FAILED:
-                return
-            if current is IngestionState.RECEIVED:
-                uow.workflow_runs.update_ingestion_status(run, str(IngestionState.QUEUED))
-                current = IngestionState.QUEUED
-            if current in {IngestionState.QUEUED, IngestionState.FETCHING_METADATA}:
-                uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
-            else:
-                return
-
-            if delivery is not None:
-                uow.webhook_deliveries.update_status(
-                    delivery, status="dead_letter", error_code=safe_code
+                self._mark_linked_dead_letter(
+                    uow,
+                    outbox,
+                    error_code=safe_code,
+                    run=run,
+                    delivery=delivery,
                 )
-            if outbox is not None:
-                uow.ingestion_outbox.mark_dead_letter(outbox, error_code=safe_code)
+            else:
+                current = IngestionState(run.ingestion_status)
+                if current is IngestionState.FAILED:
+                    return
+                if current is IngestionState.RECEIVED:
+                    uow.workflow_runs.update_ingestion_status(run, str(IngestionState.QUEUED))
+                    current = IngestionState.QUEUED
+                if current in {
+                    IngestionState.QUEUED,
+                    IngestionState.FETCHING_METADATA,
+                }:
+                    uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
+                else:
+                    return
 
         _log_outcome("worker_dead_letter", workflow_run_id=run_uuid)

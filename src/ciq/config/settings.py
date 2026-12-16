@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     webhook_dispatch_max_attempts: int = 5
     webhook_dispatch_retry_base_seconds: int = 5
     webhook_dispatch_retry_max_seconds: int = 300
+    webhook_dispatch_lease_seconds: int = 60
+    webhook_outbox_poll_interval_seconds: float = 5.0
+    webhook_outbox_batch_size: int = 50
 
     # Cookie hardening. ``None`` means "derive from CIQ_ENV": Secure is
     # enabled automatically outside development.

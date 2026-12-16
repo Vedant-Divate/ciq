@@ -154,7 +154,7 @@ def _handle_workflow_run(
             workspace_id=receipt.workspace_id,
             outbox_id=receipt.outbox_id,
         )
-        if receipt.outcome == "queued":
+        if receipt.outcome == "accepted":
             status = "queued" if dispatched else "accepted"
     return _ack_response(
         status=status,

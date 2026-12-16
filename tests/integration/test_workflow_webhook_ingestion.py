@@ -45,10 +45,14 @@ class FakeDispatcher:
     def __init__(self, *, fail_first: bool = False) -> None:
         self.calls: list[tuple[UUID, UUID]] = []
         self.fail_first = fail_first
+        self.always_fail = False
+
+    def find_existing_workflow_run_job(self, *, workspace_id: UUID, workflow_run_id: UUID) -> None:
+        return None
 
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
         self.calls.append((workspace_id, workflow_run_id))
-        if self.fail_first and len(self.calls) == 1:
+        if self.always_fail or (self.fail_first and len(self.calls) == 1):
             raise RuntimeError("redis unavailable")
         return f"workflow-run-{workflow_run_id}"
 
@@ -466,7 +470,7 @@ def test_concurrent_duplicate_receipts_create_one_run(monkeypatch) -> None:
         with ThreadPoolExecutor(max_workers=2) as executor:
             outcomes = list(executor.map(lambda _: receive(), range(2)))
 
-        assert sorted(outcomes) == ["duplicate", "queued"]
+        assert sorted(outcomes) == ["accepted", "duplicate"]
         assert len(dispatcher.calls) == 1
         check_session = maker()
         assert _counts(check_session) == {"deliveries": 1, "runs": 1, "outbox": 1}
@@ -667,3 +671,416 @@ def test_real_redis_dispatcher_enqueues_opaque_job() -> None:
     finally:
         redis_client.flushdb()
         redis_client.close()
+
+
+def _set_outbox_fields(session, **fields) -> None:
+    outbox = _only(session, IngestionOutbox)
+    assert outbox is not None
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        row = uow.session.get(IngestionOutbox, outbox.id)
+        for key, value in fields.items():
+            setattr(row, key, value)
+        uow.session.add(row)
+        uow.commit()
+
+
+def test_retryable_dispatch_failure_keeps_coherent_received_state(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    dispatcher.always_fail = True
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    session = ciq_session_factory()
+    delivery = _only(session, WebhookDelivery)
+    run = _only(session, WorkflowRun)
+    outbox = _only(session, IngestionOutbox)
+    assert delivery.status == "received"
+    assert run.ingestion_status == "received"
+    assert outbox.status == "pending"
+    assert outbox.dispatch_attempts == 1
+    assert outbox.dispatch_lease_token is None
+    assert outbox.dispatch_lease_expires_at is None
+    assert outbox.next_attempt_at is not None
+    session.close()
+
+
+def test_exhausted_dispatch_attempts_dead_letters_all_linked_rows(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    client, service, dispatcher = ingestion_setup
+    monkeypatch.setattr(service._settings, "webhook_dispatch_max_attempts", 2)
+    dispatcher.always_fail = True
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    assert response.json()["status"] == "accepted"
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    outbox_id = outbox.id
+    _set_outbox_fields(
+        session,
+        next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    session.close()
+
+    assert service.dispatch_outbox(workspace_id=workspace_id, outbox_id=outbox_id) is False
+
+    session = ciq_session_factory()
+    delivery = _only(session, WebhookDelivery)
+    run = _only(session, WorkflowRun)
+    outbox = _only(session, IngestionOutbox)
+    assert outbox.status == "dead_letter"
+    assert outbox.last_error_code == "QUEUE_UNAVAILABLE"
+    assert delivery.status == "dead_letter"
+    assert run.ingestion_status == "failed"
+    session.close()
+
+
+def test_new_service_instance_recovers_pending_outbox_without_new_webhook(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, _, dispatcher = ingestion_setup
+    dispatcher.fail_first = True
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+    assert _post(client, _payload()).json()["status"] == "accepted"
+
+    session = ciq_session_factory()
+    _set_outbox_fields(
+        session,
+        next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    session.close()
+
+    replacement_dispatcher = FakeDispatcher()
+    replacement = WebhookIngestionService(dispatcher=replacement_dispatcher)
+    counts = replacement.drain_pending_outbox()
+
+    assert counts["queued"] == 1
+    assert len(replacement_dispatcher.calls) == 1
+    session = ciq_session_factory()
+    assert _only(session, IngestionOutbox).status == "queued"
+    assert _only(session, WorkflowRun).ingestion_status == "queued"
+    assert _only(session, WebhookDelivery).status == "queued"
+    session.close()
+
+
+def test_expired_dispatch_lease_is_reclaimed_but_active_lease_is_not(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    client, service, dispatcher = ingestion_setup
+    dispatcher.fail_first = True
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+    assert _post(client, _payload()).json()["status"] == "accepted"
+
+    session = ciq_session_factory()
+    _set_outbox_fields(
+        session,
+        status="dispatching",
+        dispatch_lease_token=UUID(int=12345),
+        dispatch_lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        next_attempt_at=None,
+    )
+    session.close()
+    assert service.drain_pending_outbox()["attempted"] == 0
+
+    session = ciq_session_factory()
+    _set_outbox_fields(
+        session,
+        dispatch_lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+    )
+    session.close()
+    assert service.drain_pending_outbox()["queued"] == 1
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    assert outbox.status == "queued"
+    assert outbox.dispatch_attempts == 2
+    assert outbox.dispatch_lease_token is None
+    session.close()
+
+
+def test_crash_after_redis_enqueue_reconciles_existing_job(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+
+    _client, _, _ = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+
+    # Persist an accepted pending row without dispatching it.
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+
+    receipt = WebhookIngestionService(dispatcher=FakeDispatcher()).receive_completed(
+        event=parse_workflow_run_completed(_payload()),
+        delivery_id="delivery-crash-after-enqueue",
+        payload_sha256="b" * 64,
+    )
+    assert receipt.outbox_id is not None
+    session = ciq_session_factory()
+    _set_outbox_fields(
+        session,
+        status="dispatching",
+        dispatch_lease_token=UUID(int=999),
+        dispatch_lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+        dispatch_attempts=1,
+    )
+    session.close()
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        job_id = real_dispatcher.enqueue_workflow_run(
+            workspace_id=workspace_id, workflow_run_id=receipt.workflow_run_id
+        )
+        assert job_id == f"workflow-run-{receipt.workflow_run_id}"
+
+        service = WebhookIngestionService(dispatcher=real_dispatcher)
+        assert service.drain_pending_outbox()["queued"] == 1
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    assert _only(session, IngestionOutbox).status == "queued"
+    session.close()
+
+
+def test_conflicting_deterministic_job_is_not_reconciled_as_valid(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+
+    client, _, _ = ingestion_setup
+    session = ciq_session_factory()
+    _workspace_id, _ = _seed_workspace(session)
+    session.close()
+    response = _post(client, _payload())
+    run_id = UUID(response.json()["workflow_run_id"])
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(UUID(int=999)), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        # Make the DB row claimable again as if a prior dispatcher crashed.
+        session = ciq_session_factory()
+        _set_outbox_fields(
+            session,
+            status="pending",
+            dispatch_attempts=0,
+            dispatch_lease_token=None,
+            dispatch_lease_expires_at=None,
+            next_attempt_at=datetime.now(UTC) - timedelta(seconds=1),
+        )
+        session.close()
+
+        service = WebhookIngestionService(
+            dispatcher=RedisWorkflowRunDispatcher(redis_client=redis_client)
+        )
+        assert service.drain_pending_outbox()["attempted"] == 1
+        assert queue.count == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    delivery = _only(session, WebhookDelivery)
+    run = _only(session, WorkflowRun)
+    assert outbox.status == "dead_letter"
+    assert outbox.last_error_code == "JOB_ID_CONFLICT"
+    assert delivery.status == "dead_letter"
+    assert run.ingestion_status == "failed"
+    session.close()
+
+
+def test_late_dispatch_failure_cannot_overwrite_worker_claim(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from ciq.services.webhook_ingestion import _DispatchClaim
+
+    client, service, _ = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+    response = _post(client, _payload())
+    run_id = UUID(response.json()["workflow_run_id"])
+    assert worker_tasks.process_workflow_run(str(workspace_id), str(run_id)) == "fetching_metadata"
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    outbox_id = outbox.id
+    session.close()
+    service._record_dispatch_failure(
+        _DispatchClaim(
+            workspace_id=workspace_id,
+            outbox_id=outbox_id,
+            workflow_run_id=run_id,
+            lease_token=UUID(int=54321),
+            attempts=1,
+        ),
+        error_code="QUEUE_UNAVAILABLE",
+        force_dead_letter=True,
+    )
+
+    session = ciq_session_factory()
+    assert _only(session, WorkflowRun).ingestion_status == "fetching_metadata"
+    assert _only(session, WebhookDelivery).status == "processing"
+    assert _only(session, IngestionOutbox).status == "processing"
+    session.close()
+
+
+def test_recovery_loop_waits_between_polls_and_continues_after_errors() -> None:
+    import threading
+
+    from ciq.workers.worker import run_outbox_recovery_loop
+
+    class StubService:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def drain_pending_outbox(self, *, limit: int) -> dict[str, int]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("database unavailable")
+            return {"attempted": 0, "queued": 0, "failed": 0, "dead_letter": 0}
+
+    stop = threading.Event()
+    waits: list[float] = []
+    stub = StubService()
+
+    def fake_wait(seconds: float) -> bool:
+        waits.append(seconds)
+        if len(waits) >= 3:
+            stop.set()
+            return True
+        return False
+
+    run_outbox_recovery_loop(
+        stop,
+        service=stub,  # type: ignore[arg-type]
+        poll_interval_seconds=0.25,
+        batch_size=7,
+        wait_func=fake_wait,
+    )
+
+    assert stub.calls == 3
+    assert waits == [0.25, 0.25, 0.25]
+
+
+def test_two_concurrent_dispatchers_do_not_double_enqueue(monkeypatch) -> None:
+    """Two real transactions race one lease; Redis receives one job."""
+
+    import time
+
+    from redis import Redis
+    from rq import Queue
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    import ciq.persistence.uow as uow_module
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+    from ciq.persistence.models import Base
+
+    db_name = "ciq_phase3_dispatch_race"
+    admin_engine = create_engine(
+        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+        isolation_level="AUTOCOMMIT",
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    admin_engine.dispose()
+
+    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        seed_session = maker()
+        workspace_id, _ = _seed_workspace(seed_session)
+        seed_session.close()
+
+        receipt = WebhookIngestionService(dispatcher=FakeDispatcher()).receive_completed(
+            event=parse_workflow_run_completed(_payload()),
+            delivery_id="delivery-dispatch-race",
+            payload_sha256="c" * 64,
+        )
+        assert receipt.outbox_id is not None
+
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        enqueue_calls: list[str] = []
+
+        class SlowDispatcher:
+            def find_existing_workflow_run_job(self, **kwargs):
+                return real_dispatcher.find_existing_workflow_run_job(**kwargs)
+
+            def enqueue_workflow_run(self, **kwargs):
+                enqueue_calls.append("called")
+                time.sleep(0.35)
+                return real_dispatcher.enqueue_workflow_run(**kwargs)
+
+        barrier = Barrier(2)
+
+        def dispatch_once() -> bool:
+            service = WebhookIngestionService(dispatcher=SlowDispatcher())
+            barrier.wait(timeout=10)
+            return service.dispatch_outbox(workspace_id=workspace_id, outbox_id=receipt.outbox_id)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: dispatch_once(), range(2)))
+
+        assert sorted(results) == [False, True]
+        assert enqueue_calls == ["called"]
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert queue.count == 1
+
+        check_session = maker()
+        outbox = _only(check_session, IngestionOutbox)
+        assert outbox.status == "queued"
+        assert outbox.dispatch_attempts == 1
+        check_session.close()
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+        engine.dispose()
+        admin_engine = create_engine(
+            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+            isolation_level="AUTOCOMMIT",
+        )
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": db_name},
+            )
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        admin_engine.dispose()
