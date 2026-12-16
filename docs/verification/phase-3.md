@@ -32,11 +32,23 @@ this slice.
 - Outbox dispatcher (`src/ciq/workers/queue.py`): deterministic RQ job ID
   `workflow-run-{workflow_run_uuid}`, arguments are only workspace/run UUID
   strings, bounded `Retry` policy, job timeout and terminal failure callback.
+  Before enqueueing it validates any existing job with that ID by task and
+  workspace/run arguments; a mismatch is `JOB_ID_CONFLICT`, never a success.
+- Durable dispatch lease: claiming commits `dispatching` plus a random lease
+  token/expiry and incremented attempt count before any Redis I/O. `FOR UPDATE
+  SKIP LOCKED` prevents concurrent dispatchers from claiming the same row;
+  expired leases are reclaimable. Success/failure acknowledgements require
+  the current lease token.
+- Continuous recovery: `uv run python -m ciq.workers.worker` starts both the
+  RQ worker and an outbox recovery thread. The thread polls PostgreSQL at
+  `CIQ_WEBHOOK_OUTBOX_POLL_INTERVAL_SECONDS` (default 5s), claims at most
+  `CIQ_WEBHOOK_OUTBOX_BATCH_SIZE` (default 50) due pending or expired-lease
+  rows, and sleeps between polls including after errors.
 - Worker claim (`src/ciq/workers/tasks.py`): validates UUID arguments,
-  transitions `queued → fetching_metadata`, marks delivery `processing`, and
-  returns. Duplicate execution is a no-op once claimed. Terminal RQ failure
-  marks run `failed` and delivery/outbox `dead_letter` with a sanitized code.
-- Worker entry point: `uv run python -m ciq.workers.worker`.
+  transitions `queued → fetching_metadata`, marks delivery/outbox
+  `processing`, and returns. Duplicate execution is a no-op once claimed.
+  Terminal RQ failure marks run `failed` and delivery/outbox `dead_letter`
+  with a sanitized code.
 - Simulator: `scripts/simulate_workflow_webhook.py` signs one synthetic
   completed payload locally without printing the webhook secret.
 - Existing installation lifecycle webhook behavior is preserved.
@@ -52,22 +64,45 @@ GitHub webhook (raw body)
   → GitHub repository ID → same-workspace repository (row locked)
   → monitoring_enabled check
   → PostgreSQL transaction:
-       webhook_deliveries (unique delivery_id, SHA-256 payload hash)
-       workflow_runs (unique repository/run/attempt, state queued)
+       webhook_deliveries (unique delivery_id, SHA-256 payload hash, received)
+       workflow_runs (unique repository/run/attempt, state received)
        ingestion_outbox (unique run/delivery, status pending)
+  → claim outbox in PostgreSQL (dispatching + lease token/expiry, committed)
   → Redis/RQ enqueue(workflow_run_uuid) with deterministic job ID
-  → outbox queued, or pending with backoff if Redis is unavailable
+       (or reconcile that exact existing job)
+  → acknowledgement transaction guarded by lease token:
+       outbox queued, delivery queued, run received → queued
   → worker claim: queued → fetching_metadata (Phase 4 handoff)
+```
+
+Recovery loop (same worker process):
+
+```text
+every CIQ_WEBHOOK_OUTBOX_POLL_INTERVAL_SECONDS:
+  claim up to CIQ_WEBHOOK_OUTBOX_BATCH_SIZE due pending rows
+  or expired dispatching leases with FOR UPDATE SKIP LOCKED
+  → dispatch outside the claim transaction
+  → sleep, including after database/Redis errors
 ```
 
 Failure semantics:
 
 - PostgreSQL commit failure: no Redis enqueue; the service retries the
   transaction for constraint races and otherwise reports unavailable.
-- Redis enqueue failure after commit: HTTP 202 `accepted`, outbox remains
-  `pending` with attempt/backoff metadata; a later delivery or
-  `drain_pending_outbox()` retries it. It is never reported as queued or
-  processed.
+- Redis enqueue failure after commit: HTTP 202 `accepted`; outbox returns to
+  `pending` with attempt/backoff metadata, delivery remains `received`, and
+  run remains `received`. The worker recovery loop retries it when due; it is
+  never reported as queued or processed.
+- Crash after PostgreSQL commit but before Redis: the pending row (or an
+  expired `dispatching` lease if the crash followed claiming) is reclaimed and
+  dispatched by the recovery loop.
+- Crash after Redis accepts but before PostgreSQL acknowledgement: recovery
+  validates the existing deterministic job's task and UUID arguments and
+  reconciles it as queued; stale-lease acknowledgements cannot overwrite a
+  newer claim or a worker-claimed run.
+- Dispatch attempts exhausted or deterministic job-ID conflict: one
+  transaction sets outbox/delivery `dead_letter` and run `failed` (via
+  `received → queued → failed` internally); no linked row remains queued.
 - Duplicate delivery: HTTP 202 `duplicate`; one run/outbox/job.
 - Same run/attempt, new delivery: HTTP 202 `duplicate` (`DUPLICATE_RUN`);
   second delivery row is retained, no second run/outbox/job.
@@ -79,28 +114,46 @@ Failure semantics:
   Exhausted retries invoke the failure callback and persist dead-letter state.
 - Malformed field sets: HTTP 422 `INVALID_PAYLOAD` with only the field name.
 
+State model:
+
+| Stage | Delivery | Workflow run ingestion | Outbox |
+| --- | --- | --- | --- |
+| Durable receipt | `received` | `received` | `pending` |
+| Dispatcher claimed | `received` | `received` | `dispatching` (+ lease) |
+| Redis accepted | `queued` | `queued` | `queued` |
+| Retryable dispatch failure | `received` | `received` | `pending` (backoff) |
+| Terminal dispatch failure | `dead_letter` | `failed` | `dead_letter` |
+| Worker claimed | `processing` | `fetching_metadata` | `processing` |
+| Worker terminal failure | `dead_letter` | `failed` | `dead_letter` |
+
 No raw webhook payload, log, token, credential or arbitrary URL is persisted.
 The stored HTML URL must be an HTTPS `github.com` actions-run URL for the
 validated numeric run ID.
 
 ## Migrations
 
-New forward migration `b7c8d9e0f1a2_add_ingestion_outbox.py` (from
+Forward migration `b7c8d9e0f1a2_add_ingestion_outbox.py` (from
 `d7f4a1b2c3e4`) creates `ingestion_outbox` with workspace/repository/run/
 delivery composite tenant constraints and unique run/delivery indexes. It
 idempotently repairs two referenced tenant constraints that were absent on
-one long-lived development database. Downgrade drops only the outbox table
-and indexes.
+one long-lived development database. Correction migration
+`c9e2f4a6b8d0_add_outbox_dispatch_lease.py` adds nullable
+`dispatch_lease_token` and `dispatch_lease_expires_at` columns; its downgrade
+drops only those columns.
 
 Disposable-database cycle actually run:
 
 ```text
 upgrade_head: ok
 has_outbox: True
+has_dispatch_lease: True
+downgrade_lease: ok
+has_dispatch_lease_after_downgrade: False
 downgrade_outbox: ok
-outbox_after_downgrade: False
+has_outbox_after_downgrade: False
 reupgrade_head: ok
 has_outbox_after_reupgrade: True
+has_dispatch_lease_after_reupgrade: True
 disposable_db_dropped
 ```
 
@@ -111,7 +164,7 @@ tests; GitHub HTTP otherwise mocked):
 
 ```text
 $ uv run pytest tests/integration/test_workflow_webhook_ingestion.py -q
-29 passed, 1 warning in 4.37s
+38 passed, 1 warning in 15.99s
 ```
 
 Full gate after the implementation and test slices (exact final run is
@@ -123,11 +176,11 @@ $ mingw32-make verify
 uv run ruff check .
 All checks passed!
 uv run ruff format --check .
-98 files already formatted
+99 files already formatted
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-215 passed, 7 warnings in 9.66s
+224 passed, 7 warnings in 28.94s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -174,7 +227,14 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | New attempt | distinct run record and dispatch |
 | Concurrency | two real transactions on disposable DB → one queued, one duplicate |
 | PostgreSQL failure | simulated receive failure → 500, zero dispatches/rows |
-| Redis failure | fake dispatch failure → 202 `accepted`, pending outbox; later drain queues it |
+| Redis failure | fake dispatch failure → 202 `accepted`, coherent received/pending states; later recovery drain queues it |
+| Recovery loop | stub-service loop waits the configured interval after success and after an exception, without a tight loop |
+| Dispatch lease expiry | active lease is not stolen; expired lease is reclaimed and dispatched |
+| Crash after Redis enqueue | existing deterministic job is validated and reconciled; no second queue entry |
+| Conflicting job ID | mismatched task/args → `JOB_ID_CONFLICT`, linked rows dead-letter/failed |
+| Concurrent dispatchers | disposable-DB real transactions + real Redis: one claim/enqueue, one no-op |
+| Exhausted dispatch | linked outbox/delivery/run transition consistently to dead-letter/failed |
+| Late dispatch failure | cannot overwrite a worker-claimed fetching/processing run |
 | Worker retry | transient claim failure rolls back; retry claims once; duplicate claim no-op |
 | Dead letter | terminal callback marks run failed, delivery/outbox dead-letter |
 | Real Redis/RQ | dispatcher writes opaque UUID job; `SimpleWorker` claims seeded run |
@@ -190,6 +250,14 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - Database migration cycle was run on a disposable database, then dropped.
 - Real Redis dispatch and a real RQ `SimpleWorker` burst were exercised in
   tests against local Redis DB 15.
+- The recovery loop itself was exercised with a stub service (success and
+  exception iterations both wait the configured interval); the real claim,
+  enqueue and reconciliation paths were exercised against PostgreSQL/Redis.
+  No separate long-running worker process was manually launched for timed
+  observation in this correction pass.
+- MVP worker/recovery command:
+  `uv run python -m ciq.workers.worker` (starts RQ execution plus the
+  PostgreSQL outbox recovery thread).
 
 ## Security/privacy checks
 
@@ -201,7 +269,11 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   before run creation; composite FKs remain in force.
 - No workspace, membership, repository, token or raw payload is created from
   a webhook.
-- Queue arguments and job metadata contain only UUID/job-ID values.
+- Queue arguments and job metadata contain only UUID/job-ID values; lease
+  tokens are server-side database values and are never exposed in API
+  responses, queue arguments or logs.
+- An existing deterministic Redis job is accepted only after validating its
+  function and workspace/run arguments.
 - Error details expose field/reason codes only; logs use opaque UUIDs and
   outcome codes.
 - No GitHub write endpoint, workflow rerun, repository modification or code
@@ -236,7 +308,13 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | New attempt | implemented/tested | distinct run/outbox/dispatch |
 | Concurrent duplicates | implemented/tested | disposable-DB real transactions |
 | PG failure before enqueue | implemented/tested | no dispatch on receive failure |
-| Redis failure after commit | implemented/tested | pending outbox then drain |
+| Redis failure after commit | implemented/tested | coherent received/pending states, then recovery drain |
+| Automatic durable recovery | implemented/tested | worker recovery loop polls due pending/expired leases without a new webhook |
+| Dispatch lease crash windows | implemented/tested | active lease respected; expired reclaimed; Redis-accepted job reconciled |
+| Concurrent dispatchers | implemented/tested | disposable-DB claims + real Redis: one enqueue |
+| Conflicting deterministic job | implemented/tested | task/args validation; `JOB_ID_CONFLICT` dead-letters linked rows |
+| Exhausted dispatch states | implemented/tested | outbox/delivery dead-letter and run failed atomically |
+| Late dispatch failure after claim | implemented/tested | fetching/processing states preserved |
 | Worker retry safety | implemented/tested | rollback + idempotent claim |
 | Lifecycle regressions | implemented/tested | full suite |
 | Tenant/HMAC security regressions | implemented/tested | full suite |
@@ -253,9 +331,10 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   non-null workspace FK; they are acknowledged ignored without an orphan row.
 - Successful and other conclusions are recorded/queued; Phase 4 must apply
   the documented log-download policy.
-- Outbox dispatch attempts use process-local scheduling after enqueue failure;
-  there is no periodic sweeper process in this slice. Later deliveries and
-  explicit drain calls recover pending rows.
+- Outbox recovery runs as a thread inside the worker process. Deployments
+  must run `uv run python -m ciq.workers.worker`; running only the API does
+  not provide periodic recovery. A separate sweeper deployment and alerting
+  on dispatch lag remain operational follow-ups.
 - Structured log outcomes are emitted, but no metrics endpoint/dashboard was
   added.
 
@@ -265,6 +344,9 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - `4484666` `feat(webhook): ingest completed workflow runs via outbox`
 - `84d9f92` `test(webhook): cover replay tampering and queue failure cases`
 - `2b9906e` `test(webhook): assert handler latency budget`
+- `db3e7dc` `docs(verification): add Phase 3 first-slice gate`
+- `993249d` `feat(db): add durable outbox dispatch lease`
+- `291c9a6` `feat(queue): make outbox dispatch lease-safe and recoverable`
 - This documentation commit (implementation report SHA is in the final report)
 
 Phase 4 has not been started.
