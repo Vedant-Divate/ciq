@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from rq import Queue, Retry
 from rq.callbacks import Callback
 from rq.exceptions import DuplicateJobError, NoSuchJobError
 from rq.job import Job, JobStatus
+from rq.scheduler import RQScheduler, SchedulerNotFound
 
 from ciq.config import get_settings
 
@@ -27,13 +29,19 @@ WORKFLOW_RUN_FAILURE_CALLBACK = "ciq.workers.tasks.mark_workflow_run_dead_letter
 WORKFLOW_RUN_STOPPED_CALLBACK = "ciq.workers.tasks.mark_workflow_run_stopped"
 
 #: RQ statuses that prove Redis still holds a usable execution for this job.
+#: `CREATED` is deliberately excluded: a persisted job is not enqueued until
+#: it also appears in the expected queue. `SCHEDULED` is included only after
+#: verifying an active CIQ scheduler (see `_scheduler_is_active`).
 USABLE_JOB_STATUSES = frozenset(
     {
-        JobStatus.CREATED,
         JobStatus.QUEUED,
         JobStatus.STARTED,
-        JobStatus.DEFERRED,
         JobStatus.SCHEDULED,
+    }
+)
+UNSUPPORTED_JOB_STATUSES = frozenset(
+    {
+        JobStatus.DEFERRED,
         JobStatus.READY_TO_ENQUEUE,
         JobStatus.RATE_LIMITED,
     }
@@ -112,6 +120,36 @@ class RedisWorkflowRunDispatcher:
     def _job_id(self, workflow_run_id: UUID) -> str:
         return f"workflow-run-{workflow_run_id}"
 
+    @staticmethod
+    def scheduler_name(queue_name: str) -> str:
+        return f"ciq-{queue_name}"
+
+    def _scheduler_is_active(self) -> bool:
+        """Return whether the stable-name CIQ scheduler is heartbeating."""
+
+        try:
+            scheduler = RQScheduler.fetch(
+                self.scheduler_name(self._settings.worker_queue_name),
+                connection=self._redis,
+            )
+        except SchedulerNotFound:
+            return False
+        except Exception as exc:
+            logger.warning(
+                "workflow_ingestion_scheduler_lookup_failed error_type=%s",
+                type(exc).__name__,
+            )
+            raise QueueDispatchError(
+                "Workflow ingestion scheduler status could not be verified"
+            ) from exc
+        if self._settings.worker_queue_name not in scheduler._queue_names:
+            return False
+        heartbeat = scheduler.last_heartbeat
+        if heartbeat is None:
+            return False
+        age = datetime.now(UTC).timestamp() - heartbeat.timestamp()
+        return age <= 10
+
     def inspect_workflow_run_job(
         self, *, workspace_id: UUID, workflow_run_id: UUID
     ) -> WorkflowRunJobInspection:
@@ -151,7 +189,24 @@ class RedisWorkflowRunDispatcher:
             ) from exc
 
         status_value = status.value if isinstance(status, JobStatus) else str(status)
-        if status in USABLE_JOB_STATUSES:
+        if status is JobStatus.CREATED:
+            queue = Queue(self._settings.worker_queue_name, connection=self._redis)
+            try:
+                enqueued = job_id in queue.job_ids
+            except Exception as exc:
+                logger.warning(
+                    "workflow_ingestion_queue_membership_failed error_type=%s",
+                    type(exc).__name__,
+                )
+                raise QueueDispatchError(
+                    "Workflow ingestion queue membership could not be verified"
+                ) from exc
+            classification = "usable" if enqueued else "created"
+        elif status is JobStatus.SCHEDULED:
+            classification = "usable" if self._scheduler_is_active() else "scheduled_unpromoted"
+        elif status in UNSUPPORTED_JOB_STATUSES:
+            classification = "unsupported"
+        elif status in USABLE_JOB_STATUSES:
             classification = "usable"
         elif status is JobStatus.FINISHED:
             classification = "finished"
@@ -180,12 +235,60 @@ class RedisWorkflowRunDispatcher:
         return None
 
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
-        existing = self.find_existing_workflow_run_job(
+        inspection = self.inspect_workflow_run_job(
             workspace_id=workspace_id, workflow_run_id=workflow_run_id
         )
-        if existing is not None:
-            return existing
+        if inspection.classification in {"usable", "finished"}:
+            return inspection.job_id
+        if inspection.classification == "unsupported":
+            raise QueueDispatchError(
+                "Workflow ingestion job is in an unsupported RQ state",
+                code="JOB_UNSUPPORTED_STATE",
+            )
+        if inspection.classification == "scheduled_unpromoted":
+            raise QueueDispatchError(
+                "Workflow ingestion job is scheduled but no active scheduler was verified",
+                code="QUEUE_UNAVAILABLE",
+            )
+        if inspection.classification in {"failed", "stopped", "canceled"}:
+            raise QueueDispatchError(
+                "Workflow ingestion job ID already exists in a terminal state",
+                code="QUEUE_UNAVAILABLE",
+            )
+
         job_id = self._job_id(workflow_run_id)
+        queue = Queue(self._settings.worker_queue_name, connection=self._redis)
+        if inspection.classification == "created":
+            # The deterministic job was persisted but never enqueued. Promote
+            # that exact validated job; do not create a second job object.
+            try:
+                existing_job = Job.fetch(job_id, connection=self._redis)
+                # unique=True would reject this already-persisted hash. The
+                # DB lease holder is the only caller, and inspection proved
+                # it is not currently a queue member, so enqueue this exact
+                # validated job object without creating a second job.
+                queue.enqueue_job(existing_job, unique=False)
+            except DuplicateJobError:
+                reconciled = self.find_existing_workflow_run_job(
+                    workspace_id=workspace_id, workflow_run_id=workflow_run_id
+                )
+                if reconciled is not None:
+                    return reconciled
+                raise QueueDispatchError(
+                    "Workflow ingestion job could not be promoted from created state",
+                    code="QUEUE_UNAVAILABLE",
+                ) from None
+            except QueueDispatchError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "workflow_ingestion_created_job_promotion_failed error_type=%s",
+                    type(exc).__name__,
+                )
+                raise QueueDispatchError(
+                    "Created workflow ingestion job could not be enqueued"
+                ) from exc
+            return job_id
         retry = Retry(
             max=self._settings.worker_max_retries,
             interval=self._retry_intervals(),

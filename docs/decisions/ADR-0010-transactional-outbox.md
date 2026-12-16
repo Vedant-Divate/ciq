@@ -69,6 +69,19 @@ RQ jobs also register an `on_stopped` callback that dead-letters stopped
 work, but periodic reconciliation remains necessary for canceled, failed or
 disappeared jobs whose callbacks do not run.
 
+Existing-job inspection is fail-closed. `CREATED` is usable only if the job
+is actually present in the expected queue's job list; otherwise the
+dispatcher promotes that exact validated job through `Queue.enqueue_job`
+rather than creating a second job. `SCHEDULED` is usable only when the
+stable-name CIQ scheduler heartbeat for the expected queue is fresh.
+`DEFERRED`, `READY_TO_ENQUEUE` and `RATE_LIMITED` are unsupported for CIQ
+jobs, and unknown statuses or inspection errors are never acknowledged as
+queued. Interval retries therefore require the scheduler started by the
+worker entry point before its recovery thread: POSIX scheduler creation
+uses spawn/fork from the still-single-threaded supervisor, while Windows
+uses RQ's spawn-based scheduler process. RQ lock election keeps one active
+scheduler per queue.
+
 Worker runtime by platform (RQ 3.0.1): Windows uses `SimpleWorker`, which
 never calls `os.fork()` but executes in-process (no process isolation and no
 enforced death-penalty timeouts). POSIX uses `SpawnWorker`, which spawns a

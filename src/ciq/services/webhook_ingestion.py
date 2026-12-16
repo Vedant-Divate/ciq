@@ -449,7 +449,7 @@ class WebhookIngestionService:
             self._record_dispatch_failure(
                 claim,
                 error_code=safe_code,
-                force_dead_letter=safe_code == "JOB_ID_CONFLICT",
+                force_dead_letter=safe_code in {"JOB_ID_CONFLICT", "JOB_UNSUPPORTED_STATE"},
             )
             _log_outcome("dispatch_failed", workflow_run_id=claim.workflow_run_id)
             return False
@@ -643,6 +643,21 @@ class WebhookIngestionService:
             if current is not IngestionState.QUEUED:
                 return "stale", None
 
+            if classification == "scheduled_unpromoted":
+                delay = min(
+                    self._settings.webhook_dispatch_retry_base_seconds
+                    * (2 ** max(0, claim.attempts - 1)),
+                    self._settings.webhook_dispatch_retry_max_seconds,
+                )
+                row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
+                    seconds=delay + secrets.randbelow(1000) / 1000
+                )
+                row.last_error_code = "SCHEDULER_UNAVAILABLE"
+                row.updated_at = now_utc()
+                uow.session.add(row)
+                uow.session.flush()
+                return "unavailable", None
+
             if classification == "usable":
                 row.dispatch_lease_token = None
                 row.dispatch_lease_expires_at = None
@@ -651,7 +666,7 @@ class WebhookIngestionService:
                 uow.session.flush()
                 return "usable", None
 
-            if classification == "missing":
+            if classification in {"missing", "created"}:
                 if claim.attempts >= max(1, self._settings.webhook_dispatch_max_attempts):
                     self._mark_linked_dead_letter(
                         uow,
@@ -684,6 +699,7 @@ class WebhookIngestionService:
                 "failed": "JOB_FAILED",
                 "stopped": "JOB_STOPPED",
                 "canceled": "JOB_CANCELED",
+                "unsupported": "JOB_UNSUPPORTED_STATE",
             }
             error_code = error_by_classification.get(classification)
             if error_code is not None:

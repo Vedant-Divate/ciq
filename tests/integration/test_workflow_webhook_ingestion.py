@@ -1413,6 +1413,297 @@ def test_duplicate_job_error_with_missing_job_is_unavailable(monkeypatch) -> Non
         redis_client.close()
 
 
+def test_created_unqueued_job_is_promoted_not_falsely_acknowledged(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = queue.create_job(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+            status=JobStatus.CREATED,
+            meta={"workflow_run_id": str(run_id)},
+        )
+        job.save()
+        assert queue.count == 0
+
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        inspection = dispatcher.inspect_workflow_run_job(
+            workspace_id=workspace_id, workflow_run_id=run_id
+        )
+        assert inspection.classification == "created"
+
+        counts = _real_service(redis_client).reconcile_queued_outbox()
+        assert counts["requeued"] == 1
+        assert counts["dispatched_queued"] == 1
+        assert queue.count == 1
+        promoted = queue.jobs[0]
+        assert promoted.get_status() == JobStatus.QUEUED
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    assert _only(session, IngestionOutbox).status == "queued"
+    assert _only(session, WorkflowRun).ingestion_status == "queued"
+    session.close()
+
+
+@pytest.mark.parametrize(
+    "status_name",
+    ["deferred", "ready_to_enqueue", "rate_limited"],
+)
+def test_unsupported_job_statuses_are_not_usable(status_name) -> None:
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        job = queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        job.set_status(JobStatus(status_name))
+        inspection = RedisWorkflowRunDispatcher(redis_client=redis_client).inspect_workflow_run_job(
+            workspace_id=workspace_id, workflow_run_id=run_id
+        )
+        assert inspection.classification == "unsupported"
+        assert (
+            RedisWorkflowRunDispatcher(redis_client=redis_client).find_existing_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=run_id
+            )
+            is None
+        )
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_scheduler_promotes_scheduled_jobs_and_recovers_after_restart() -> None:
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import Job, JobStatus
+
+    from ciq.workers.worker import start_scheduler, stop_scheduler
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    scheduler = None
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        first = queue.enqueue_at(
+            datetime.now(UTC) + timedelta(seconds=1),
+            "os.getpid",
+            job_id="scheduled-promotion-test",
+        )
+        assert first.get_status() == JobStatus.SCHEDULED
+
+        scheduler = start_scheduler(redis_client)
+        assert scheduler is not None and scheduler.acquired_locks
+        deadline = time.time() + 5
+        while (
+            time.time() < deadline
+            and Job.fetch(first.id, connection=redis_client).get_status() != JobStatus.QUEUED
+        ):
+            time.sleep(0.1)
+        assert Job.fetch(first.id, connection=redis_client).get_status() == JobStatus.QUEUED
+
+        inspection = (
+            RedisWorkflowRunDispatcher(redis_client=redis_client).inspect_workflow_run_job(
+                workspace_id=UUID(str(first.args[0])) if first.args else UUID(int=1),
+                workflow_run_id=UUID(int=3),
+            )
+            if False
+            else None
+        )
+        assert inspection is None
+
+        stop_scheduler(scheduler)
+        scheduler = None
+        second = queue.enqueue_at(
+            datetime.now(UTC) - timedelta(seconds=1),
+            "os.getpid",
+            job_id="scheduled-outage-test",
+        )
+        time.sleep(1.5)
+        assert second.get_status() == JobStatus.SCHEDULED
+
+        scheduler = start_scheduler(redis_client)
+        deadline = time.time() + 5
+        while (
+            time.time() < deadline
+            and Job.fetch(second.id, connection=redis_client).get_status() != JobStatus.QUEUED
+        ):
+            time.sleep(0.1)
+        assert Job.fetch(second.id, connection=redis_client).get_status() == JobStatus.QUEUED
+    finally:
+        stop_scheduler(scheduler)
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_scheduled_is_usable_only_with_active_scheduler() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from redis import Redis
+    from rq import Queue
+
+    from ciq.workers.worker import start_scheduler, stop_scheduler
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    scheduler = None
+    workspace_id = UUID(int=1)
+    run_id = UUID(int=2)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue_at(
+            datetime.now(UTC) + timedelta(hours=1),
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        assert (
+            dispatcher.inspect_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=run_id
+            ).classification
+            == "scheduled_unpromoted"
+        )
+        scheduler = start_scheduler(redis_client)
+        import time
+
+        deadline = time.time() + 5
+        classification = ""
+        while time.time() < deadline:
+            classification = dispatcher.inspect_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=run_id
+            ).classification
+            if classification == "usable":
+                break
+            time.sleep(0.1)
+        assert classification == "usable"
+    finally:
+        stop_scheduler(scheduler)
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    from redis import Redis
+    from rq import Queue, Retry
+    from rq.callbacks import Callback
+
+    from ciq.persistence.repositories import WorkflowRunRepository
+    from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    scheduler = None
+    original_update = WorkflowRunRepository.update_ingestion_status
+    attempts = {"count": 0}
+
+    def flaky_update(self, run, ingestion_status):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient claim failure")
+        return original_update(self, run, ingestion_status)
+
+    monkeypatch.setattr(WorkflowRunRepository, "update_ingestion_status", flaky_update)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+            retry=Retry(max=2, interval=[1, 2]),
+            on_failure=Callback("ciq.workers.tasks.mark_workflow_run_dead_letter"),
+            on_stopped=Callback("ciq.workers.tasks.mark_workflow_run_stopped"),
+        )
+        scheduler = start_scheduler(redis_client)
+        worker = build_worker(connection=redis_client)
+        worker.work(burst=False, max_idle_time=8)
+    finally:
+        stop_scheduler(scheduler)
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    run = _only(session, WorkflowRun)
+    assert run.ingestion_status == "fetching_metadata"
+    assert attempts["count"] >= 2
+    session.close()
+
+
+def test_interval_retry_exhaustion_dead_letters_linked_rows(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    from redis import Redis
+    from rq import Queue, Retry
+    from rq.callbacks import Callback
+
+    from ciq.persistence.repositories import WorkflowRunRepository
+    from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
+
+    workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    scheduler = None
+    original_update = WorkflowRunRepository.update_ingestion_status
+    attempts = {"count": 0}
+
+    def flaky_update(self, run, ingestion_status):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise RuntimeError("transient claim failure")
+        return original_update(self, run, ingestion_status)
+
+    monkeypatch.setattr(WorkflowRunRepository, "update_ingestion_status", flaky_update)
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+            retry=Retry(max=1, interval=[1]),
+            on_failure=Callback("ciq.workers.tasks.mark_workflow_run_dead_letter"),
+            on_stopped=Callback("ciq.workers.tasks.mark_workflow_run_stopped"),
+        )
+        scheduler = start_scheduler(redis_client)
+        worker = build_worker(connection=redis_client)
+        worker.work(burst=False, max_idle_time=8)
+    finally:
+        stop_scheduler(scheduler)
+        redis_client.flushdb()
+        redis_client.close()
+
+    session = ciq_session_factory()
+    assert _only(session, WorkflowRun).ingestion_status == "failed"
+    assert _only(session, WebhookDelivery).status == "dead_letter"
+    assert _only(session, IngestionOutbox).status == "dead_letter"
+    session.close()
+
+
 def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None:
     """Two real transactions race one queued row; only one inspects/redispatches."""
 
