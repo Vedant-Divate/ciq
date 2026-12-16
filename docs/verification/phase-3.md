@@ -50,8 +50,11 @@ this slice.
   interpreter per job, preserving isolation/timeouts without forking the
   multithreaded supervisor). The default fork-based `Worker` is not used.
   Before the recovery thread starts, the entry point elects and starts the
-  stable-name RQ scheduler for the queue, so interval retries have an active
-  promoter on both platforms; shutdown signals and joins that scheduler.
+  uniquely-owned RQ scheduler for the queue (discovered by lock owner, never
+  a shared constant token), so interval retries have an active promoter on
+  both platforms; shutdown signals and joins that scheduler. The recovery
+  loop supervises it: unexpected child death is detected, its lock is left
+  to expire safely, and a replacement is spawned only after election.
 - Queued-job reconciliation: the recovery loop also leases `queued` outbox
   rows and validates the deterministic Redis job by expected queue origin,
   task, workspace/run arguments and explicit usable statuses. Missing jobs
@@ -129,9 +132,11 @@ Failure semantics:
 - Job persisted as `CREATED` but absent from the queue: not acknowledged as
   usable; the validated existing job is promoted through RQ's
   `Queue.enqueue_job` under the dispatch/redispatch claim.
-- Job `SCHEDULED`: usable only while the stable-name scheduler heartbeat for
-  the expected queue is fresh; otherwise it remains unpromoted and is retried
-  later without a false queued acknowledgement.
+- Job `SCHEDULED`: usable only while the elected scheduler discovered from
+  the RQ queue lock has a fresh heartbeat for the expected queue; otherwise
+  it remains unpromoted and is retried later without a false queued
+  acknowledgement. The worker supervisor restarts a dead scheduler only
+  after its lock expires or is safely released.
 - Deferred, ready-to-enqueue, rate-limited or unknown statuses: unsupported;
   reconciliation dead-letters coherently instead of acknowledging them.
 - Duplicate delivery: HTTP 202 `duplicate`; one run/outbox/job.
@@ -195,7 +200,7 @@ tests; GitHub HTTP otherwise mocked):
 
 ```text
 $ uv run pytest tests/integration/test_workflow_webhook_ingestion.py -q
-67 passed, 1 warning in 30.34s
+71 passed, 1 warning in 38.32s
 ```
 
 Full gate after the implementation and test slices (exact final run is
@@ -211,7 +216,7 @@ uv run ruff format --check .
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-253 passed, 7 warnings in 37.80s
+257 passed, 7 warnings in 46.17s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -224,7 +229,7 @@ pnpm -C frontend test -- --run
       Tests  19 passed (19)
 pnpm -C frontend build
 ✓ 1685 modules transformed.
-✓ built in 394ms
+✓ built in 707ms
 exit 0
 ```
 
@@ -316,6 +321,12 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   outcome codes.
 - No GitHub write endpoint, workflow rerun, repository modification or code
   execution exists in this slice.
+- **Trusted-Redis boundary:** RQ's default pickle serializer can execute code
+  if an attacker can write crafted jobs to Redis. Redis must remain trusted
+  infrastructure. JSON serialization was evaluated for these UUID/string-only
+  jobs but not adopted in this correction to avoid a partial serializer
+  migration across dispatcher, worker, scheduler and existing jobs; it remains
+  a deployment follow-up.
 - Domain and diagnosis packages remain independent of framework/IO imports;
   the new parser/service live outside those packages.
 
@@ -359,7 +370,9 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Existing-job fail-closed validation | implemented/tested | queue/task/args/status validation; lookup failure never queues |
 | Concurrent reconcilers | implemented/tested | disposable-DB lease race: one inspection/redispatch |
 | CREATED not falsely queued | implemented/tested | persisted job absent from queue is promoted through existing-job enqueue |
-| Scheduled only with active scheduler | implemented/tested | stable-name heartbeat required; promotion/outage/restart exercised |
+| Scheduled only with active scheduler | implemented/tested | elected-owner heartbeat required; promotion/outage/restart and unexpected-death recovery exercised |
+| Scheduler election/supervision | implemented/tested | unique owner per candidate; second candidate cannot acquire or release owner's lock; dead child replaced after expiry |
+| Created promotion race | implemented/tested | Lua-atomic promotion: stale claimant resumes with exactly one queue entry and one worker claim |
 | Interval retry lifecycle | implemented/tested | scheduler promotes retry to claim; exhaustion dead-letters linked rows |
 | Lifecycle regressions | implemented/tested | full suite |
 | Tenant/HMAC security regressions | implemented/tested | full suite |
@@ -401,6 +414,8 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - `291c9a6` `feat(queue): make outbox dispatch lease-safe and recoverable`
 - `30b1f4d` `feat(queue): reconcile queued jobs and select safe worker runtime`
 - `0a2fd5a` `fix(queue): fail closed on unusable RQ job states and run scheduler`
+- `264ac63` `docs(verification): record RQ scheduler and job-state corrections`
+- `4096b73` `fix(queue): elect unique scheduler owner and atomically promote created jobs`
 - This documentation commit (implementation report SHA is in the final report)
 
 Phase 4 has not been started.
