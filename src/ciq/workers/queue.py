@@ -57,8 +57,12 @@ TERMINAL_JOB_STATUSES = frozenset(
 )
 
 # Atomically promote one persisted CREATED job iff it is not already queued.
-# KEYS[1]=job hash, KEYS[2]=queue list; ARGV[1]=job id, ARGV[2]=direction,
-# ARGV[3]=created status, ARGV[4]=queued status, ARGV[5]=enqueued_at.
+# KEYS[1]=job hash, KEYS[2]=queue list, KEYS[3]=RQ queue registry set
+# (`Queue.redis_queues_keys`, read by `Queue.all()`); ARGV[1]=job id,
+# ARGV[2]=direction, ARGV[3]=created status, ARGV[4]=queued status,
+# ARGV[5]=enqueued_at, ARGV[6]=queue key.
+# Returns 1 when this call inserted the job, 2 when it was already queued,
+# 0 when the atomic check rejected the promotion.
 _PROMOTE_CREATED_JOB_SCRIPT = """
 for _, queued_id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
     if queued_id == ARGV[1] then
@@ -69,6 +73,9 @@ if redis.call('HGET', KEYS[1], 'status') ~= ARGV[3] then
     return 0
 end
 redis.call('HSET', KEYS[1], 'status', ARGV[4], 'enqueued_at', ARGV[5])
+-- Register the queue exactly like RQ's own enqueue paths, in the same
+-- atomic operation, so the promoted job stays discoverable via Queue.all().
+redis.call('SADD', KEYS[3], ARGV[6])
 if ARGV[2] == 'L' then
     redis.call('LPUSH', KEYS[2], ARGV[1])
 else
@@ -259,21 +266,31 @@ class RedisWorkflowRunDispatcher:
             return inspection.job_id
         return None
 
-    def _promote_created_job(self, job: Job, queue: Queue) -> bool:
-        """Atomically enqueue one validated CREATED job iff absent from queue."""
+    def _promote_created_job(self, job: Job, queue: Queue) -> int:
+        """Atomically enqueue one validated CREATED job iff absent from queue.
+
+        The status transition, the queue insertion and the RQ queue-registry
+        registration all happen inside one Redis-side atomic script, so a
+        concurrent or stale claimant can never both insert the job or leave
+        the queue unregistered.
+
+        Returns 1 when this call inserted the job, 2 when another caller had
+        already inserted it, and 0 when the job was no longer `CREATED`.
+        """
 
         script = self._redis.register_script(_PROMOTE_CREATED_JOB_SCRIPT)
         result = script(
-            keys=[job.key, queue.key],
+            keys=[job.key, queue.key, Queue.redis_queues_keys],
             args=[
                 job.id,
                 "R",
                 JobStatus.CREATED.value,
                 JobStatus.QUEUED.value,
                 utcformat(datetime.now(UTC)),
+                queue.key,
             ],
         )
-        return result in {1, 2}
+        return int(result)
 
     def enqueue_workflow_run(self, *, workspace_id: UUID, workflow_run_id: UUID) -> str:
         inspection = self.inspect_workflow_run_job(
@@ -305,10 +322,11 @@ class RedisWorkflowRunDispatcher:
             try:
                 existing_job = Job.fetch(job_id, connection=self._redis)
                 # unique=True would reject this already-persisted hash. The
-                # Lua promotion is atomic at the Redis boundary: it enqueues
-                # this exact job only if still CREATED and absent from the
-                # queue list, so a stale DB lease holder cannot duplicate it.
-                if not self._promote_created_job(existing_job, queue):
+                # Lua promotion is atomic at the Redis boundary: it promotes
+                # this exact job, registers the queue and inserts it only if
+                # still CREATED and absent from the queue list, so a stale DB
+                # lease holder cannot duplicate it or leave it unregistered.
+                if self._promote_created_job(existing_job, queue) == 0:
                     raise QueueDispatchError(
                         "Workflow ingestion job could not be promoted from created state",
                         code="QUEUE_UNAVAILABLE",

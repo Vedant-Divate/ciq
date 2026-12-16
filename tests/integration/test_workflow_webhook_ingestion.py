@@ -1951,6 +1951,154 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
         admin_engine.dispose()
 
 
+def test_promoted_created_job_registers_queue_for_rq_discovery(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Promotion registers the queue in RQ's registry inside the Lua script."""
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import Job, JobStatus
+
+    from ciq.workers.worker import build_worker
+
+    client, _, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    run_id = UUID(response.json()["workflow_run_id"])
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.create_job(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+            status=JobStatus.CREATED,
+            meta={"workflow_run_id": str(run_id)},
+        ).save()
+        assert queue.count == 0
+        assert "ciq-workflow-ingestion" not in {q.name for q in Queue.all(redis_client)}
+
+        job_id = RedisWorkflowRunDispatcher(redis_client=redis_client).enqueue_workflow_run(
+            workspace_id=workspace_id, workflow_run_id=run_id
+        )
+        assert job_id == f"workflow-run-{run_id}"
+
+        entries = redis_client.lrange(queue.key, 0, -1)
+        assert entries.count(job_id.encode()) == 1
+        assert queue.count == 1
+        assert "ciq-workflow-ingestion" in {q.name for q in Queue.all(redis_client)}
+        promoted = Job.fetch(job_id, connection=redis_client)
+        assert promoted.get_status() == JobStatus.QUEUED
+        assert promoted.origin == "ciq-workflow-ingestion"
+
+        build_worker(connection=redis_client).work(burst=True)
+
+        session = ciq_session_factory()
+        delivery = _only(session, WebhookDelivery)
+        run = _only(session, WorkflowRun)
+        outbox = _only(session, IngestionOutbox)
+        assert delivery.status == "processing"
+        assert run.ingestion_status == "fetching_metadata"
+        assert outbox.processing_attempts == 1
+        session.close()
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_concurrent_lua_promotion_of_created_job_is_atomic(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Two claimants holding a pre-promotion CREATED job both run the Lua script.
+
+    Both claimant paths validate and fetch the identical job while it is still
+    `CREATED` and absent from the queue, so each holds its own pre-promotion
+    `Job` object before a barrier releases the two real `_promote_created_job()`
+    calls together. Redis must serialize the check/update/push/register, so
+    exactly one caller performs the insertion and the other observes the job
+    already present.
+    """
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import Job, JobStatus
+
+    from ciq.workers.worker import build_worker
+
+    client, _, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, _ = _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    run_id = UUID(response.json()["workflow_run_id"])
+    job_id = f"workflow-run-{run_id}"
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.create_job(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=job_id,
+            status=JobStatus.CREATED,
+            meta={"workflow_run_id": str(run_id)},
+        ).save()
+        assert queue.count == 0
+        assert "ciq-workflow-ingestion" not in {q.name for q in Queue.all(redis_client)}
+
+        # Released together, immediately before the two Lua promotions.
+        release = Barrier(2, timeout=10)
+
+        def claimant() -> int:
+            dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+            inspection = dispatcher.inspect_workflow_run_job(
+                workspace_id=workspace_id, workflow_run_id=run_id
+            )
+            assert inspection.classification == "created"
+            assert job_id not in queue.job_ids
+            assert Job.fetch(job_id, connection=redis_client).get_status() == JobStatus.CREATED
+            fetched = Job.fetch(job_id, connection=redis_client)
+            release.wait(timeout=10)
+            return dispatcher._promote_created_job(fetched, queue)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(claimant), pool.submit(claimant)]
+            results = [future.result(timeout=10) for future in futures]
+
+        assert sorted(results) == [1, 2]
+
+        entries = redis_client.lrange(queue.key, 0, -1)
+        assert entries.count(job_id.encode()) == 1
+        assert queue.count == 1
+        assert Job.fetch(job_id, connection=redis_client).get_status() == JobStatus.QUEUED
+        assert "ciq-workflow-ingestion" in {q.name for q in Queue.all(redis_client)}
+
+        build_worker(connection=redis_client).work(burst=True)
+
+        session = ciq_session_factory()
+        delivery = _only(session, WebhookDelivery)
+        run = _only(session, WorkflowRun)
+        outbox = _only(session, IngestionOutbox)
+        assert delivery.status == "processing"
+        assert run.ingestion_status == "fetching_metadata"
+        assert outbox.processing_attempts == 1
+        assert outbox.dispatch_attempts == 1
+        session.close()
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
 def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None:
     """Two real transactions race one queued row; only one inspects/redispatches."""
 
