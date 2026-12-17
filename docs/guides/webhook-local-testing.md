@@ -186,22 +186,32 @@ The webhook endpoint should return `202 Accepted` with `status: "queued"`.
 ### Check Database State
 
 ```bash
-# Query the database
+# Query the database for the seeded workspace
 uv run python -c "
+from uuid import UUID
+from sqlalchemy import select
 from ciq.persistence.uow import unit_of_work
 from ciq.persistence.models import WebhookDelivery, WorkflowRun, IngestionOutbox
 
+workspace_id = UUID('...')  # use the workspace ID from seeding
+
 with unit_of_work() as uow:
     print('=== Webhook Deliveries ===')
-    for d in uow.webhook_deliveries.list_all():
+    for d in uow.session.execute(
+        select(WebhookDelivery).where(WebhookDelivery.workspace_id == workspace_id)
+    ).scalars():
         print(f'  {d.delivery_id}: {d.status} ({d.error_code})')
 
     print('=== Workflow Runs ===')
-    for r in uow.workflow_runs.list_all():
+    for r in uow.session.execute(
+        select(WorkflowRun).where(WorkflowRun.workspace_id == workspace_id)
+    ).scalars():
         print(f'  {r.id}: {r.ingestion_status} (GH run {r.github_run_id} attempt {r.run_attempt})')
 
     print('=== Outbox ===')
-    for o in uow.ingestion_outbox.list_all():
+    for o in uow.session.execute(
+        select(IngestionOutbox).where(IngestionOutbox.workspace_id == workspace_id)
+    ).scalars():
         print(f'  {o.id}: {o.status} (attempts: {o.dispatch_attempts})')
 "
 ```
@@ -284,9 +294,25 @@ uv run python -c "
 from ciq.services.observability import get_ingestion_counters
 counters = get_ingestion_counters()
 print(counters.get_all())
+counters.close()
 "
 ```
 
 Counters track: `received`, `valid`, `rejected`, `duplicate`, `queued`, `retrying`, `dead_letter`.
 
-Counters reset when Redis is cleared/restarted.
+Counter semantics:
+- `received`: every request reaching the webhook receiver, including rejected ones
+- `valid`: signed and structurally valid webhooks (HMAC + JSON + field validation all pass)
+- `rejected`: invalid signature, oversized body, malformed payload
+- `duplicate`: duplicate delivery ID or duplicate (repository, run, attempt)
+- `queued`: successful effective queue dispatch to Redis/RQ (immediate + recovery)
+- `retrying`: dispatch attempt that failed with retry state durably persisted
+- `dead_letter`: durable transition into terminal dead-letter state
+
+API and worker processes each create their own `IngestionCounters` Redis client
+against the same shared Redis hash (`ciq:webhook:counters`). Counters are
+best-effort: Redis failures are swallowed and never break ingestion or worker
+processing. Owned Redis connections should be closed via `counters.close()`.
+
+Counters reset when Redis is cleared/restarted. No metrics endpoint or dashboard
+is exposed.

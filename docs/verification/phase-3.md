@@ -361,8 +361,10 @@ break webhook acknowledgement, worker execution, or state transitions.
 - Counter keys are fixed and low-cardinality only. No workspace IDs,
   repository names, delivery IDs, workflow IDs, raw error text, or log
   contents are used as counter keys.
-- Counters are shared across API and worker processes via a single injected
-  `IngestionCounters` instance.
+- Counters are shared across API and worker processes via their own Redis-backed
+  counter clients against the same fixed Redis hash (`ciq:webhook:counters`).
+  Each process creates its own `IngestionCounters` instance; owned Redis
+  connections are closed via `counters.close()`.
 - Counters reset when Redis is cleared or restarted. No metrics endpoint or
   dashboard is exposed (Phase 8 follow-up).
 
@@ -385,6 +387,12 @@ Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove
 - Duplicate delivery: `duplicate++`
 - Successful immediate dispatch: `queued++`
 - Recovery dispatch after failure: `queued++`
+- Oversized body via HTTP: `received++`, `rejected++`, `valid` unchanged
+- Missing server secret via HTTP: `received++`, `rejected` unchanged
+- Valid counter increments even when DB persistence fails (503)
+- Dispatch exhaustion: `dead_letter++` once
+- Reconciliation of terminal job: `dead_letter++` once
+- Repeated worker terminal callback: `dead_letter++` once total (no double-count)
 - Counter hash contains only the seven fixed field names
 - `reset()` clears all counter values
 
