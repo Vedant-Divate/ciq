@@ -101,6 +101,30 @@ def _ack_response(
     )
 
 
+async def _read_body_within_limit(request: Request, max_bytes: int) -> tuple[bytes, bool]:
+    """Read request body in bounded chunks.
+
+    Consumes the request stream incrementally and stops as soon as the
+    cumulative size exceeds ``max_bytes``. Returns ``(body, within_limit)``.
+    When ``within_limit`` is ``False``, ``body`` contains only the partial
+    chunks read before the limit was exceeded and must not be used for HMAC
+    verification or persistence. When within the limit, ``body`` is the
+    complete raw request body, byte-for-byte identical to what the client
+    sent, suitable for HMAC verification.
+    """
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():  # type: ignore[attr-defined]
+        total += len(chunk)
+        if total > max_bytes:
+            # Exceeded the limit: stop consuming immediately, do not retain
+            # or read the remainder. The partial body is discarded.
+            return b"".join(chunks), False
+        chunks.append(chunk)
+    return b"".join(chunks), True
+
+
 def _handle_workflow_run(
     *,
     ingestion_service: WebhookIngestionService,
@@ -204,8 +228,11 @@ async def github_webhook(
     counters = ingestion_service.counters
     counters.increment_received()
 
-    raw_body = await request.body()
-    if len(raw_body) > settings.max_webhook_bytes:
+    # Read the body in bounded chunks so an oversized request is rejected
+    # without buffering the entire payload. Preserve exact raw bytes for HMAC
+    # verification when within the configured limit.
+    raw_body, within_limit = await _read_body_within_limit(request, settings.max_webhook_bytes)
+    if not within_limit:
         counters.increment_rejected()
         raise ApiError(
             "PAYLOAD_TOO_LARGE",
