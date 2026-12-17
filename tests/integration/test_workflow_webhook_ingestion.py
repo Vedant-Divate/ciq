@@ -29,6 +29,7 @@ from ciq.persistence.models import (
     WorkflowRun,
 )
 from ciq.persistence.uow import UnitOfWork
+from ciq.services.observability import IngestionCounter
 from ciq.services.webhook_ingestion import WebhookIngestionService
 from ciq.workers import tasks as worker_tasks
 from ciq.workers.queue import RedisWorkflowRunDispatcher
@@ -2342,3 +2343,215 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
             )
             conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
         admin_engine.dispose()
+
+
+def test_error_code_validation_accepts_numeric_codes() -> None:
+    """_safe_error_code accepts numeric error codes such as HTTP_429."""
+
+    from ciq.services.webhook_ingestion import _safe_error_code
+
+    assert _safe_error_code("HTTP_429") == "HTTP_429"
+    assert _safe_error_code("QUEUE_UNAVAILABLE") == "QUEUE_UNAVAILABLE"
+    assert _safe_error_code("JOB_ID_CONFLICT") == "JOB_ID_CONFLICT"
+    assert _safe_error_code("DISPATCH_EXHAUSTED") == "DISPATCH_EXHAUSTED"
+
+
+def test_error_code_validation_rejects_invalid_strings() -> None:
+    """_safe_error_code falls back to WORKER_FAILED for invalid strings."""
+
+    from ciq.services.webhook_ingestion import _safe_error_code
+
+    assert _safe_error_code("") == "WORKER_FAILED"
+    assert _safe_error_code("lowercase") == "WORKER_FAILED"
+    assert _safe_error_code("has spaces") == "WORKER_FAILED"
+    assert _safe_error_code("has-dashes") == "WORKER_FAILED"
+    assert _safe_error_code("a" * 65) == "WORKER_FAILED"
+    assert _safe_error_code(None) == "WORKER_FAILED"  # type: ignore[arg-type]
+
+
+def test_webhook_counters_invalid_signature(ciq_session_factory, ingestion_setup) -> None:
+    """Invalid signature: received++, rejected++, valid stays at 0."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    body = json.dumps(_payload()).encode()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-bad-sig",
+            "x-hub-signature-256": "sha256=" + "0" * 64,
+        },
+    )
+
+    assert response.status_code == 401
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0)
+
+
+def test_webhook_counters_malformed_payload_not_valid(ciq_session_factory, ingestion_setup) -> None:
+    """Malformed payload: received++, rejected++, valid stays at 0."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    payload = copy.deepcopy(_payload())
+    payload["workflow_run"]["head_sha"] = "not-a-sha"
+    body = json.dumps(payload).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "content-type": "application/json",
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-malformed",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 422
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0)
+
+
+def test_webhook_counters_duplicate_delivery(ciq_session_factory, ingestion_setup) -> None:
+    """Duplicate delivery: duplicate++."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    first = _post(client, _payload())
+    second = _post(client, _payload())
+
+    assert first.json()["status"] == "queued"
+    assert second.json()["status"] == "duplicate"
+
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("duplicate", 0) == counters_before.get("duplicate", 0) + 1
+
+
+def test_webhook_counters_immediate_dispatch_increments_queued(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Successful immediate dispatch: queued++."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("queued", 0) == counters_before.get("queued", 0) + 1
+
+
+def test_webhook_counters_recovery_dispatch_increments_queued(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Recovery dispatch after a previous failure: queued++."""
+
+    client, service, dispatcher = ingestion_setup
+    dispatcher.always_fail = True
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    # First attempt: dispatch fails, retrying is recorded internally
+    response = _post(client, _payload())
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+
+    counters_after_first = service.counters.get_all()
+    assert counters_after_first.get("retrying", 0) == counters_before.get("retrying", 0) + 1
+
+    # Recovery: make dispatcher work and set next_attempt_at to the past
+    dispatcher.always_fail = False
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    outbox_id = outbox.id
+    from datetime import UTC, datetime, timedelta
+
+    from ciq.persistence.uow import UnitOfWork
+
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        row = uow.session.get(IngestionOutbox, outbox_id)
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.session.add(row)
+        uow.commit()
+    session.close()
+
+    # Drain via recovery
+    counts = service.drain_pending_outbox()
+    assert counts["queued"] == 1
+
+    counters_after_recovery = service.counters.get_all()
+    assert counters_after_recovery.get("queued", 0) == counters_after_first.get("queued", 0) + 1
+
+
+def test_counter_keys_are_fixed_low_cardinality(ciq_session_factory, ingestion_setup) -> None:
+    """Counter hash contains only the seven fixed field names."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    _post(client, _payload())
+
+    all_keys = set(service.counters.get_all().keys())
+    expected_keys = {
+        "received",
+        "valid",
+        "rejected",
+        "duplicate",
+        "queued",
+        "retrying",
+        "dead_letter",
+    }
+    assert all_keys <= expected_keys
+
+
+def test_counter_reset_clears_all(ciq_session_factory, ingestion_setup) -> None:
+    """reset() clears all counter values."""
+
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    _post(client, _payload())
+    assert service.counters.get(IngestionCounter.RECEIVED) >= 1
+
+    service.counters.reset()
+    assert service.counters.get_all() == {}
+    assert service.counters.get(IngestionCounter.RECEIVED) == 0
