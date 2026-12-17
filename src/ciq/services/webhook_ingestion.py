@@ -89,6 +89,15 @@ class WebhookIngestionService:
         """Return the shared counter instance used by this service."""
         return self._counters
 
+    def close(self) -> None:
+        """Close the counter client this service owns, if any.
+
+        Externally supplied counter clients are never closed here.
+        Safe to call multiple times.
+        """
+
+        self._counters.close()
+
     # -- receipt ---------------------------------------------------------
 
     def receive_completed(

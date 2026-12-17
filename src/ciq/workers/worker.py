@@ -223,27 +223,35 @@ def run_outbox_recovery_loop(
         else poll_interval_seconds
     )
     batch = settings.webhook_outbox_batch_size if batch_size is None else batch_size
+    # Own the service (and therefore its counter client) when none is supplied,
+    # so it can be cleaned up when the loop exits. An externally supplied
+    # service is not closed here.
+    owns_service = service is None
     ingestion_service = service or WebhookIngestionService()
     wait = wait_func or stop_event.wait
 
-    while not stop_event.is_set():
-        try:
-            if scheduler_supervisor is not None:
-                scheduler_supervisor.ensure()
-            counts = ingestion_service.drain_pending_outbox(limit=batch)
-            logger.info(
-                "outbox_recovery attempted=%s queued=%s failed=%s dead_letter=%s",
-                counts.get("attempted", 0),
-                counts.get("queued", 0),
-                counts.get("failed", 0),
-                counts.get("dead_letter", 0),
-            )
-        except Exception as exc:  # keep recovery alive through transient outages
-            logger.warning(
-                "outbox_recovery_failed error_type=%s",
-                type(exc).__name__,
-            )
-        wait(max(0.0, interval))
+    try:
+        while not stop_event.is_set():
+            try:
+                if scheduler_supervisor is not None:
+                    scheduler_supervisor.ensure()
+                counts = ingestion_service.drain_pending_outbox(limit=batch)
+                logger.info(
+                    "outbox_recovery attempted=%s queued=%s failed=%s dead_letter=%s",
+                    counts.get("attempted", 0),
+                    counts.get("queued", 0),
+                    counts.get("failed", 0),
+                    counts.get("dead_letter", 0),
+                )
+            except Exception as exc:  # keep recovery alive through transient outages
+                logger.warning(
+                    "outbox_recovery_failed error_type=%s",
+                    type(exc).__name__,
+                )
+            wait(max(0.0, interval))
+    finally:
+        if owns_service:
+            ingestion_service.close()
 
 
 def main() -> None:

@@ -4,35 +4,43 @@ Counters are stored in a Redis hash with fixed field names and updated via
 atomic HINCRBY operations. Counter failures never break webhook acknowledgement,
 worker execution, or state transitions.
 
-Counter semantics (exactly once per delivery outcome where practical):
+Counter semantics (best-effort operational metrics, not the source of truth):
 
 - ``received``: every request that reaches the webhook receiver, including
   requests subsequently rejected (oversized body, invalid signature,
   malformed payload). Incremented first, before any rejection logic.
+  Request-level counters are not tied to a database transaction.
 - ``valid``: a webhook that passes raw-body HMAC-SHA256 verification AND
   structurally valid JSON/payload parsing. Incremented only after both
   conditions pass. An invalid signature or malformed payload never counts
-  as valid.
+  as valid. Request-level; not tied to a database transaction.
 - ``rejected``: invalid signature, oversized body, or malformed/rejected
   payload (invalid JSON, non-object payload, missing delivery ID, failed
-  field validation).
+  field validation). Request-level; not tied to a database transaction.
 - ``duplicate``: duplicate delivery ID or duplicate (repository, run,
   attempt) combination.
 - ``queued``: successful effective queue dispatch to Redis/RQ. Includes both
   immediate dispatch in the webhook request path and recovery dispatch after
-  a previous failure/outage.
+  a previous failure/outage. Incremented only after the database state
+  transition commits.
 - ``retrying``: a dispatch attempt that failed and had its retry state
   durably persisted (outbox returned to ``pending`` with backoff).
+  Incremented only after the database state transition commits.
 - ``dead_letter``: a durable transition into terminal dead-letter state
   (exhausted dispatch attempts, deterministic job conflict, or terminal RQ
-  job status).
+  job status). Incremented only after the database state transition commits.
 
-Counters are intentionally approximate: Redis and PostgreSQL cannot
-participate in a single transaction, so a counter may be incremented even if
-the enclosing database transaction later rolls back. Counter operations are
-best-effort — any Redis error is logged and swallowed. Counters share fixed,
-low-cardinality keys only; no workspace IDs, repository names, delivery IDs,
-workflow IDs, raw error text, or log contents are used as counter keys.
+Retrying, dead_letter, and queued counters are incremented only after the
+enclosing database transaction commits successfully. Because database commits
+and Redis counter increments are separate operations (they cannot participate
+in one transaction), a process crash or Redis failure after a successful
+database commit can cause an undercount, never a false increment. A database
+rollback never produces a retrying/dead_letter/queued increment.
+
+Counters are best-effort: any Redis error is logged and swallowed. Counters
+share fixed, low-cardinality keys only; no workspace IDs, repository names,
+delivery IDs, workflow IDs, raw error text, or log contents are used as
+counter keys.
 
 Counters are stored in Redis and reset when Redis is cleared or restarted.
 No metrics endpoint or dashboard is exposed.
@@ -42,6 +50,7 @@ from __future__ import annotations
 
 import logging
 from enum import StrEnum
+from typing import Self
 
 from redis import Redis
 
@@ -71,9 +80,16 @@ class IngestionCounters:
     All operations are best-effort: any Redis error is logged and swallowed
     so that counter failures never affect the primary ingestion flow.
 
-    A single shared instance should be injected into both the API route and
-    the ingestion service so that both paths update the same Redis hash.
-    Owned Redis connections are closed via :meth:`close`.
+    Ownership model: an ``IngestionCounters`` instance either owns its Redis
+    client (created internally) or wraps a client supplied by the caller.
+    Only owned clients are closed by :meth:`close`. Callers that supply their
+    own client retain responsibility for closing it.
+
+    The instance can be used as a context manager::
+
+        with IngestionCounters() as counters:
+            counters.increment_received()
+    # client closed here, if owned
     """
 
     def __init__(self, redis_client: Redis | None = None) -> None:
@@ -84,10 +100,26 @@ class IngestionCounters:
             socket_connect_timeout=2,
             socket_timeout=2,
         )
+        self._closed = False
 
     def close(self) -> None:
+        """Close the owned Redis client, if any.
+
+        Safe to call multiple times. Externally supplied clients are never
+        closed by this instance.
+        """
+
+        if self._closed:
+            return
+        self._closed = True
         if self._owns_client:
             self._redis.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _safe_incr(self, counter: IngestionCounter, amount: int = 1) -> None:
         """Atomically increment a counter, swallowing any Redis errors.
@@ -95,6 +127,9 @@ class IngestionCounters:
         A bounded socket timeout ensures best-effort telemetry never holds
         the webhook request or worker indefinitely.
         """
+
+        if self._closed:
+            return
         try:
             self._redis.hincrby(_COUNTER_KEY, counter.value, amount)
         except Exception as exc:  # pragma: no cover - best-effort only
@@ -133,6 +168,8 @@ class IngestionCounters:
 
     def get_all(self) -> dict[str, int]:
         """Return all counters as a plain dict (strings decoded to int)."""
+        if self._closed:
+            return {}
         try:
             raw = self._redis.hgetall(_COUNTER_KEY)
             return {k.decode() if isinstance(k, bytes) else k: int(v) for k, v in raw.items()}
@@ -142,6 +179,8 @@ class IngestionCounters:
 
     def get(self, counter: IngestionCounter) -> int:
         """Return a single counter value, or 0 if unavailable."""
+        if self._closed:
+            return 0
         try:
             val = self._redis.hget(_COUNTER_KEY, counter.value)
             return int(val) if val is not None else 0
@@ -155,6 +194,8 @@ class IngestionCounters:
 
     def reset(self) -> None:
         """Reset all counters (for testing or operational clearing)."""
+        if self._closed:
+            return
         try:
             self._redis.delete(_COUNTER_KEY)
         except Exception as exc:  # pragma: no cover - best-effort only

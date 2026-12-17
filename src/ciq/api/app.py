@@ -4,7 +4,8 @@ Responses contain only static status information. Connection errors are
 reduced to safe status strings so no host, credential or driver detail leaks.
 """
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI, Response, status
@@ -16,11 +17,29 @@ from ciq.api.errors import register_error_handlers
 from ciq.api.routes import auth, webhooks, workspaces
 from ciq.config import get_settings
 from ciq.persistence.database import database_available
+from ciq.services.observability import IngestionCounters
 from ciq.workers.queue import queue_available
 
 HealthStatus = Literal["ok"]
 ComponentStatus = Literal["ok", "unavailable"]
 ReadyStatus = Literal["ready", "not_ready"]
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Application lifespan.
+
+    The API owns a shared ``IngestionCounters`` Redis client used by webhook
+    request dependencies. It is created at startup and closed on shutdown,
+    including exceptional shutdown paths. Externally supplied counter clients
+    are never closed by the application.
+    """
+
+    app.state.ingestion_counters = IngestionCounters()
+    try:
+        yield
+    finally:
+        app.state.ingestion_counters.close()
 
 
 class HealthResponse(BaseModel):
@@ -43,7 +62,11 @@ def create_app(
     """Build the application, allowing checks to be replaced in tests."""
 
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, version=__version__)
+    app = FastAPI(
+        title=settings.app_name,
+        version=__version__,
+        lifespan=_lifespan,
+    )
 
     register_error_handlers(app)
 

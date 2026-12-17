@@ -20,7 +20,11 @@ def process_workflow_run(workspace_id: str, workflow_run_id: str) -> str:
 
     if not isinstance(workspace_id, str) or not isinstance(workflow_run_id, str):
         raise ValueError("Invalid workflow ingestion job arguments")
-    return WebhookIngestionService().claim_workflow_run(workspace_id, workflow_run_id)
+    service = WebhookIngestionService()
+    try:
+        return service.claim_workflow_run(workspace_id, workflow_run_id)
+    finally:
+        service.close()
 
 
 def mark_workflow_run_stopped(job: Any, connection: Any) -> None:
@@ -34,11 +38,15 @@ def mark_workflow_run_stopped(job: Any, connection: Any) -> None:
     if not isinstance(workspace_id, str) or not isinstance(workflow_run_id, str):
         logger.warning("workflow_ingestion_stopped invalid_job_arguments")
         return
-    WebhookIngestionService().mark_workflow_run_dead_letter(
-        workspace_id,
-        workflow_run_id,
-        error_code="JOB_STOPPED",
-    )
+    service = WebhookIngestionService()
+    try:
+        service.mark_workflow_run_dead_letter(
+            workspace_id,
+            workflow_run_id,
+            error_code="JOB_STOPPED",
+        )
+    finally:
+        service.close()
 
 
 def mark_workflow_run_dead_letter(job: Any, connection: Any, *exc_info: Any) -> None:
@@ -54,8 +62,12 @@ def mark_workflow_run_dead_letter(job: Any, connection: Any, *exc_info: Any) -> 
         return
     if getattr(job, "should_retry", False):
         return
-    WebhookIngestionService().mark_workflow_run_dead_letter(
-        workspace_id,
-        workflow_run_id,
-        error_code="WORKER_FAILED",
-    )
+    service = WebhookIngestionService()
+    try:
+        service.mark_workflow_run_dead_letter(
+            workspace_id,
+            workflow_run_id,
+            error_code="WORKER_FAILED",
+        )
+    finally:
+        service.close()

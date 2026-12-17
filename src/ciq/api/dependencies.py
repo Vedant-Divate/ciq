@@ -93,16 +93,24 @@ def get_workspace_service(
     return WorkspaceService(github_client=github_client)
 
 
-def get_workflow_ingestion_service() -> WebhookIngestionService:
+def get_workflow_ingestion_service(
+    request: Request,
+) -> WebhookIngestionService:
     """Build the webhook ingestion service with the Redis/RQ dispatcher.
 
-    A shared ingestion-counter instance is injected so that the API route
-    and the ingestion service update the same Redis hash.
+    When the FastAPI application owns a shared counter client (installed on
+    ``app.state`` by the application lifespan), that instance is reused so the
+    API does not create an unmanaged Redis client on every request. Otherwise
+    (for example in worker or test contexts without an owning application), a
+    fresh counter client is created and owned by this service instance; the
+    caller is responsible for closing it.
     """
 
+    app_counters = getattr(request.app.state, "ingestion_counters", None)
+    counters = app_counters or get_ingestion_counters()
     return WebhookIngestionService(
         dispatcher=RedisWorkflowRunDispatcher(),
-        counters=get_ingestion_counters(),
+        counters=counters,
     )
 
 
