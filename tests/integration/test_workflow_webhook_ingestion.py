@@ -6,6 +6,7 @@ one explicit real-Redis test. PostgreSQL is real and savepoint-isolated.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import hmac
@@ -22,6 +23,7 @@ from sqlalchemy import func, select
 
 from ciq.api.app import create_app
 from ciq.api.dependencies import get_workflow_ingestion_service
+from ciq.api.routes.webhooks import _read_body_within_limit
 from ciq.config import get_settings
 from ciq.persistence.models import (
     IngestionOutbox,
@@ -2784,3 +2786,178 @@ def test_repeated_terminal_callback_increments_once(ciq_session_factory, ingesti
     worker_tasks.mark_workflow_run_dead_letter(FakeJob(), None)
     counters_after_second = service.counters.get_all()
     assert counters_after_second.get("dead_letter", 0) == counters_after_first.get("dead_letter", 0)
+
+
+def test_dead_letter_counter_not_incremented_on_db_rollback(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    """Dead-letter counter must not increment when DB commit fails/rolls back.
+
+    Exercises the real dispatch path: an outbox row with exhausted attempts is
+    claimed, the unit_of_work commit is forced to fail, and the test verifies
+    that (a) the exception propagates, (b) the counter is not incremented,
+    and (c) the DB does not retain the dead-letter transition.
+    """
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    outbox_id = outbox.id
+    workspace_id = outbox.workspace_id
+
+    # Make attempts exceed max to trigger dead-letter on next claim
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        row = uow.session.get(IngestionOutbox, outbox_id)
+        row.dispatch_attempts = 100
+        row.status = "pending"
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.session.add(row)
+        uow.commit()
+    session.close()
+
+    # Force commit to fail inside unit_of_work so the dead-letter transition
+    # rolls back and the post-commit counter increment never runs.
+    def failing_commit(self) -> None:
+        raise RuntimeError("database commit failed")
+
+    monkeypatch.setattr(UnitOfWork, "commit", failing_commit)
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        service.dispatch_outbox(workspace_id=workspace_id, outbox_id=outbox_id)
+
+    # Counter must NOT have been incremented despite the attempted transition
+    counters_after = service.counters.get_all()
+    assert counters_after.get("dead_letter", 0) == counters_before.get("dead_letter", 0)
+
+    # DB must not retain the dead-letter transition
+    session = ciq_session_factory()
+    outbox = session.get(IngestionOutbox, outbox_id)
+    assert outbox is not None
+    assert outbox.status != "dead_letter"
+    session.close()
+
+
+class _StreamingRequest:
+    """Mock request with a controllable stream() for early-stop testing."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.consumed_count = 0
+
+    async def stream(self):  # type: ignore[no-untyped-def]
+        for chunk in self._chunks:
+            self.consumed_count += 1
+            yield chunk
+
+
+def test_streaming_body_exact_limit_is_accepted() -> None:
+    """Body exactly at max_webhook_bytes proceeds through validation."""
+    settings = get_settings()
+    exact = b"x" * settings.max_webhook_bytes
+
+    request = _StreamingRequest([exact])
+    body, within_limit = asyncio.run(_read_body_within_limit(request, settings.max_webhook_bytes))
+
+    assert within_limit is True
+    assert body == exact
+
+
+def test_streaming_body_over_limit_by_one_byte_is_rejected() -> None:
+    """Body exceeding max_webhook_bytes by one byte is not within limit."""
+    settings = get_settings()
+    over = b"x" * (settings.max_webhook_bytes + 1)
+
+    request = _StreamingRequest([over])
+    _body, within_limit = asyncio.run(_read_body_within_limit(request, settings.max_webhook_bytes))
+
+    assert within_limit is False
+
+
+def test_streaming_early_stop_does_not_consume_remainder() -> None:
+    """Consumption stops as soon as the limit is exceeded; later chunks unread."""
+    settings = get_settings()
+    limit = settings.max_webhook_bytes
+
+    # First chunk within limit, second chunk pushes it over, third should
+    # never be read.
+    chunk1 = b"x" * (limit // 2)
+    chunk2 = b"x" * (limit // 2 + 10)
+    chunk3 = b"x" * 100
+
+    request = _StreamingRequest([chunk1, chunk2, chunk3])
+    _body, within_limit = asyncio.run(_read_body_within_limit(request, settings.max_webhook_bytes))
+
+    assert within_limit is False
+    # Only the first two chunks should have been consumed; the third was
+    # not read because the limit was already exceeded by chunk2.
+    assert request.consumed_count == 2
+
+
+def test_oversized_request_no_persistence_or_dispatch(ciq_session_factory, ingestion_setup) -> None:
+    """Oversized body: 413, rejected +1, no DB rows or dispatch."""
+    client, service, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+    dispatch_calls_before = len(dispatcher.calls)
+
+    app_settings = get_settings()
+    oversized = b"x" * (app_settings.max_webhook_bytes + 1)
+    signature = hmac.new(WEBHOOK_SECRET.encode(), oversized, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=oversized,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-oversized-no-persist",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 413
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0)
+    assert len(dispatcher.calls) == dispatch_calls_before
+
+    # No DB rows persisted
+    session = ciq_session_factory()
+    assert _counts(session) == {"deliveries": 0, "runs": 0, "outbox": 0}
+    session.close()
+
+
+def test_valid_request_hmac_against_original_bytes(ciq_session_factory, ingestion_setup) -> None:
+    """Valid request verifies HMAC against exact original raw bytes."""
+    client, _service, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    body = json.dumps(_payload()).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "content-type": "application/json",
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-hmac-verify",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    assert len(dispatcher.calls) == 1

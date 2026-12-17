@@ -8,12 +8,15 @@ counter backend failures never break webhook ingestion or worker processing.
 from __future__ import annotations
 
 import pytest
+from fastapi.testclient import TestClient
 
+from ciq.api.app import create_app
 from ciq.services.observability import (
     IngestionCounter,
     IngestionCounters,
     get_ingestion_counters,
 )
+from ciq.services.webhook_ingestion import WebhookIngestionService
 
 
 class FakeRedis:
@@ -23,6 +26,7 @@ class FakeRedis:
         self._data: dict[str, dict[str, int]] = {}
         self.fail: bool = False
         self.fail_on: set[str] | None = None
+        self.closed: bool = False
 
     def hincrby(self, key: str, field: str, amount: int = 1) -> int:
         if self.fail:
@@ -47,6 +51,9 @@ class FakeRedis:
         if self.fail:
             raise ConnectionError("redis unavailable")
         return self._data.pop(key, 0) and 1
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def test_all_seven_counters_increment() -> None:
@@ -273,3 +280,81 @@ def test_reset_clears_all_counters() -> None:
 
     assert counters.get_all() == {}
     assert counters.get(IngestionCounter.RECEIVED) == 0
+
+
+def test_close_closes_owned_client(monkeypatch) -> None:
+    """close() closes an owned Redis client and marks the instance closed."""
+    redis = FakeRedis()
+    monkeypatch.setattr("ciq.services.observability.Redis.from_url", lambda *a, **k: redis)
+    counters = IngestionCounters()  # owns its client
+    assert counters._owns_client is True
+    counters.close()
+    assert counters._closed is True
+    assert redis.closed is True
+
+
+def test_close_does_not_close_externally_supplied_client() -> None:
+    """close() leaves an externally supplied Redis client open."""
+    redis = FakeRedis()
+    counters = IngestionCounters(redis_client=redis)
+    assert counters._owns_client is False
+    counters.close()
+    assert counters._closed is True
+    assert redis.closed is False
+
+
+def test_close_is_idempotent() -> None:
+    """close() is safe to call multiple times."""
+    redis = FakeRedis()
+    counters = IngestionCounters(redis_client=redis)
+    counters.close()
+    counters.close()
+    assert counters._closed is True
+    assert redis.closed is False
+
+
+def test_context_manager_closes_on_exception() -> None:
+    """Using IngestionCounters as a context manager closes on exception."""
+    redis = FakeRedis()
+    counters = IngestionCounters(redis_client=redis)
+    try:
+        with counters:
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    assert counters._closed is True
+    assert redis.closed is False
+
+
+def test_service_close_closes_owned_counter(monkeypatch) -> None:
+    """WebhookIngestionService.close() closes its owned counter client."""
+    redis = FakeRedis()
+    monkeypatch.setattr("ciq.services.observability.Redis.from_url", lambda *a, **k: redis)
+    service = WebhookIngestionService()  # creates owned counter client
+    assert service.counters._owns_client is True
+    service.close()
+    assert service.counters._closed is True
+    assert redis.closed is True
+
+
+def test_service_close_leaves_injected_client_open() -> None:
+    """WebhookIngestionService.close() does not close an injected counter."""
+    redis = FakeRedis()
+    counters = IngestionCounters(redis_client=redis)
+    service = WebhookIngestionService(counters=counters)
+    service.close()
+    assert service.counters._closed is True
+    assert redis.closed is False
+
+
+def test_app_owned_counter_client_closed_on_shutdown() -> None:
+    """The FastAPI app owns a counter client closed on shutdown."""
+    app = create_app()
+    counters = None
+    with TestClient(app):  # lifespan runs on enter/exit
+        counters = app.state.ingestion_counters
+        assert counters._owns_client is True
+        assert counters._closed is False
+
+    assert counters is not None
+    assert counters._closed is True
