@@ -413,6 +413,10 @@ class WebhookIngestionService:
                     )
                 )
             uow.session.flush()
+        # Counter increments after DB transaction commits so a rollback cannot
+        # leave counters inconsistent with persisted state.
+        for _ in range(dead_lettered):
+            self._counters.increment_dead_letter()
         return claims, dead_lettered
 
     def dispatch_outbox(self, *, workspace_id: UUID, outbox_id: UUID) -> bool:
@@ -636,10 +640,15 @@ class WebhookIngestionService:
 
         Counter increments for dead_letter outcomes happen after the DB
         transaction commits so that a rollback cannot leave counters
-        inconsistent with persisted state.
+        inconsistent with persisted state. Dead-letter branches record the
+        intended outcome inside the transaction and fall through to the
+        post-commit increment rather than returning early.
         """
 
         increment_dead_letter = False
+        outcome: str = "stale"
+        redispatch: _DispatchClaim | None = None
+
         with unit_of_work() as uow:
             row = uow.ingestion_outbox.get_by_id_for_update(
                 workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
@@ -675,82 +684,86 @@ class WebhookIngestionService:
                     uow, row, error_code="JOB_FAILED", run=run, delivery=delivery
                 )
                 increment_dead_letter = True
-                return "dead_letter", None
-            if current is not IngestionState.QUEUED:
+                outcome = "dead_letter"
+            elif current is not IngestionState.QUEUED:
                 return "stale", None
 
-            if classification == "scheduled_unpromoted":
-                delay = min(
-                    self._settings.webhook_dispatch_retry_base_seconds
-                    * (2 ** max(0, claim.attempts - 1)),
-                    self._settings.webhook_dispatch_retry_max_seconds,
-                )
-                row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
-                    seconds=delay + secrets.randbelow(1000) / 1000
-                )
-                row.last_error_code = "SCHEDULER_UNAVAILABLE"
-                row.updated_at = now_utc()
-                uow.session.add(row)
-                uow.session.flush()
-                return "unavailable", None
-
-            if classification == "usable":
-                row.dispatch_lease_token = None
-                row.dispatch_lease_expires_at = None
-                row.updated_at = now_utc()
-                uow.session.add(row)
-                uow.session.flush()
-                return "usable", None
-
-            if classification in {"missing", "created"}:
-                if claim.attempts >= max(1, self._settings.webhook_dispatch_max_attempts):
-                    self._mark_linked_dead_letter(
-                        uow,
-                        row,
-                        error_code="DISPATCH_EXHAUSTED",
-                        run=run,
-                        delivery=delivery,
+            if not increment_dead_letter:
+                if classification == "scheduled_unpromoted":
+                    delay = min(
+                        self._settings.webhook_dispatch_retry_base_seconds
+                        * (2 ** max(0, claim.attempts - 1)),
+                        self._settings.webhook_dispatch_retry_max_seconds,
                     )
-                    increment_dead_letter = True
-                    return "dead_letter", None
-                attempts = claim.attempts + 1
-                row.status = "dispatching"
-                row.job_id = None
-                row.dispatch_attempts = attempts
-                row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
-                    seconds=max(1, self._settings.webhook_dispatch_lease_seconds)
-                )
-                row.updated_at = now_utc()
-                uow.session.add(row)
-                uow.session.flush()
-                return "requeued", _DispatchClaim(
-                    workspace_id=claim.workspace_id,
-                    outbox_id=claim.outbox_id,
-                    workflow_run_id=claim.workflow_run_id,
-                    lease_token=claim.lease_token,
-                    attempts=attempts,
-                )
+                    row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
+                        seconds=delay + secrets.randbelow(1000) / 1000
+                    )
+                    row.last_error_code = "SCHEDULER_UNAVAILABLE"
+                    row.updated_at = now_utc()
+                    uow.session.add(row)
+                    uow.session.flush()
+                    outcome = "unavailable"
 
-            error_by_classification = {
-                "finished": "JOB_FINISHED_UNCLAIMED",
-                "failed": "JOB_FAILED",
-                "stopped": "JOB_STOPPED",
-                "canceled": "JOB_CANCELED",
-                "unsupported": "JOB_UNSUPPORTED_STATE",
-            }
-            error_code = error_by_classification.get(classification)
-            if error_code is not None:
-                self._mark_linked_dead_letter(
-                    uow, row, error_code=error_code, run=run, delivery=delivery
-                )
-                increment_dead_letter = True
-                return "dead_letter", None
+                elif classification == "usable":
+                    row.dispatch_lease_token = None
+                    row.dispatch_lease_expires_at = None
+                    row.updated_at = now_utc()
+                    uow.session.add(row)
+                    uow.session.flush()
+                    outcome = "usable"
 
-            return "stale", None
+                elif classification in {"missing", "created"}:
+                    if claim.attempts >= max(1, self._settings.webhook_dispatch_max_attempts):
+                        self._mark_linked_dead_letter(
+                            uow,
+                            row,
+                            error_code="DISPATCH_EXHAUSTED",
+                            run=run,
+                            delivery=delivery,
+                        )
+                        increment_dead_letter = True
+                        outcome = "dead_letter"
+                    else:
+                        attempts = claim.attempts + 1
+                        row.status = "dispatching"
+                        row.job_id = None
+                        row.dispatch_attempts = attempts
+                        row.dispatch_lease_expires_at = datetime.now(UTC) + timedelta(
+                            seconds=max(1, self._settings.webhook_dispatch_lease_seconds)
+                        )
+                        row.updated_at = now_utc()
+                        uow.session.add(row)
+                        uow.session.flush()
+                        outcome = "requeued"
+                        redispatch = _DispatchClaim(
+                            workspace_id=claim.workspace_id,
+                            outbox_id=claim.outbox_id,
+                            workflow_run_id=claim.workflow_run_id,
+                            lease_token=claim.lease_token,
+                            attempts=attempts,
+                        )
+
+                else:
+                    error_by_classification = {
+                        "finished": "JOB_FINISHED_UNCLAIMED",
+                        "failed": "JOB_FAILED",
+                        "stopped": "JOB_STOPPED",
+                        "canceled": "JOB_CANCELED",
+                        "unsupported": "JOB_UNSUPPORTED_STATE",
+                    }
+                    error_code = error_by_classification.get(classification)
+                    if error_code is not None:
+                        self._mark_linked_dead_letter(
+                            uow, row, error_code=error_code, run=run, delivery=delivery
+                        )
+                        increment_dead_letter = True
+                        outcome = "dead_letter"
+
         # Counter increments after DB transaction commit
         if increment_dead_letter:
             self._counters.increment_dead_letter()
-        return "stale", None  # unreachable but keeps type checker happy
+
+        return outcome, redispatch
 
     def _acknowledge_reconciliation_unavailable(self, claim: _DispatchClaim) -> str:
         delay = min(
@@ -914,7 +927,12 @@ class WebhookIngestionService:
     def mark_workflow_run_dead_letter(
         self, workspace_id: str, workflow_run_id: str, *, error_code: str = "WORKER_FAILED"
     ) -> None:
-        """Mark run/delivery/outbox terminal after bounded worker retries."""
+        """Mark run/delivery/outbox terminal after bounded worker retries.
+
+        Only increments the dead_letter counter when this invocation causes
+        a new terminal transition. A repeated callback for an already
+        dead-lettered outbox/delivery/run must not increment again.
+        """
 
         try:
             workspace_uuid = UUID(workspace_id)
@@ -923,6 +941,7 @@ class WebhookIngestionService:
             return
 
         safe_code = _safe_error_code(error_code)
+        increment_dead_letter = False
         with unit_of_work() as uow:
             outbox = uow.ingestion_outbox.get_by_workflow_run_for_update(
                 workspace_id=workspace_uuid, workflow_run_id=run_uuid
@@ -934,16 +953,20 @@ class WebhookIngestionService:
                 return
             delivery = None
             if outbox is not None:
-                delivery = uow.webhook_deliveries.get_by_id_for_update(
-                    workspace_id=workspace_uuid, delivery_pk=outbox.webhook_delivery_id
-                )
-                self._mark_linked_dead_letter(
-                    uow,
-                    outbox,
-                    error_code=safe_code,
-                    run=run,
-                    delivery=delivery,
-                )
+                # Only count as a new dead_letter transition if not already
+                # dead_lettered. A repeated callback must not double-count.
+                if outbox.status != "dead_letter":
+                    delivery = uow.webhook_deliveries.get_by_id_for_update(
+                        workspace_id=workspace_uuid, delivery_pk=outbox.webhook_delivery_id
+                    )
+                    self._mark_linked_dead_letter(
+                        uow,
+                        outbox,
+                        error_code=safe_code,
+                        run=run,
+                        delivery=delivery,
+                    )
+                    increment_dead_letter = True
             else:
                 current = IngestionState(run.ingestion_status)
                 if current is IngestionState.FAILED:
@@ -956,9 +979,9 @@ class WebhookIngestionService:
                     IngestionState.FETCHING_METADATA,
                 }:
                     uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
+                    increment_dead_letter = True
                 else:
                     return
-            increment_dead_letter = True
 
         # Counter increment after DB transaction commit
         if increment_dead_letter:

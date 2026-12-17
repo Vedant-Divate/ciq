@@ -137,6 +137,11 @@ def _handle_workflow_run(
             details={"field": exc.field},
         ) from exc
 
+    # HMAC + JSON + delivery ID + payload field validation all passed:
+    # this is a valid signed and structurally valid webhook. Increment valid
+    # before database persistence so a DB outage still counts it as valid.
+    counters.increment_valid()
+
     payload_sha256 = hashlib.sha256(raw_body).hexdigest()
     try:
         receipt = ingestion_service.receive_completed(
@@ -145,15 +150,12 @@ def _handle_workflow_run(
             payload_sha256=payload_sha256,
         )
     except WebhookIngestionUnavailable as exc:
+        # valid was already incremented above; DB outage does not undo it.
         raise ApiError(
             "INGESTION_UNAVAILABLE",
             "Workflow webhook could not be durably accepted",
             503,
         ) from exc
-
-    # All validation (HMAC, JSON, delivery ID, payload fields) passed:
-    # this is a valid signed and structurally valid webhook.
-    counters.increment_valid()
 
     # Increment counters based on receipt outcome
     if receipt.outcome == "duplicate":
@@ -199,8 +201,12 @@ async def github_webhook(
     """Receive a GitHub App webhook delivery."""
 
     settings = get_settings()
+    counters = ingestion_service.counters
+    counters.increment_received()
+
     raw_body = await request.body()
     if len(raw_body) > settings.max_webhook_bytes:
+        counters.increment_rejected()
         raise ApiError(
             "PAYLOAD_TOO_LARGE",
             "Webhook payload exceeds the configured size limit",
@@ -208,14 +214,13 @@ async def github_webhook(
         )
 
     if not settings.github_webhook_secret:
+        # received was already incremented above; a missing server secret
+        # is not a malformed payload, so do not increment rejected.
         raise ApiError(
             "WEBHOOK_NOT_CONFIGURED",
             "Webhook secret is not configured on this server",
             500,
         )
-
-    counters = ingestion_service.counters
-    counters.increment_received()
 
     signature = request.headers.get("x-hub-signature-256")
     if not verify_signature(raw_body, signature, settings.github_webhook_secret):
@@ -238,10 +243,6 @@ async def github_webhook(
         counters.increment_rejected()
         raise ApiError("INVALID_PAYLOAD", "Webhook payload must be a JSON object", 400)
 
-    # HMAC verification and structural JSON parsing both passed. The
-    # valid counter is incremented inside _handle_workflow_run after
-    # delivery-ID and payload field validation also pass, so a malformed
-    # workflow_run payload never counts as valid.
     action = str(payload.get("action") or "") or None
     installation_id = _installation_id(payload)
 
