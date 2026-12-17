@@ -20,7 +20,7 @@ from ciq.config import get_settings
 from ciq.domain.types import IngestionState, is_valid_transition, now_utc
 from ciq.integrations.github.workflow_run import WorkflowRunCompletedEvent
 from ciq.persistence.uow import unit_of_work
-from ciq.services.observability import IngestionCounter, get_ingestion_counters
+from ciq.services.observability import IngestionCounters, get_ingestion_counters
 from ciq.workers.queue import (
     QueueDispatchError,
     RedisWorkflowRunDispatcher,
@@ -29,7 +29,7 @@ from ciq.workers.queue import (
 
 logger = logging.getLogger(__name__)
 
-_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0_]{0,63}$")
+_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 
 
 class WebhookIngestionUnavailable(RuntimeError):
@@ -78,11 +78,16 @@ class WebhookIngestionService:
     def __init__(
         self,
         dispatcher: WorkflowRunDispatcher | None = None,
-        counters: IngestionCounter | None = None,
+        counters: IngestionCounters | None = None,
     ) -> None:
         self._dispatcher = dispatcher
         self._settings = get_settings()
         self._counters = counters or get_ingestion_counters()
+
+    @property
+    def counters(self) -> IngestionCounters:
+        """Return the shared counter instance used by this service."""
+        return self._counters
 
     # -- receipt ---------------------------------------------------------
 
@@ -461,6 +466,12 @@ class WebhookIngestionService:
             return False
 
         accepted = self._record_dispatch_success(claim, job_id=job_id)
+        # Increment queued after successful dispatch acknowledgement, whether
+        # the dispatch came from the immediate webhook path or the recovery
+        # loop. Only count when the DB transaction actually acknowledged the
+        # dispatch (not when it was stale or already queued).
+        if accepted:
+            self._counters.increment_queued()
         _log_outcome(
             "dispatch_queued" if accepted else "dispatch_ack_stale",
             workflow_run_id=claim.workflow_run_id,
@@ -522,6 +533,8 @@ class WebhookIngestionService:
             self._settings.webhook_dispatch_retry_max_seconds,
         )
         next_attempt = datetime.now(UTC) + timedelta(seconds=delay + secrets.randbelow(1000) / 1000)
+        increment_dead_letter = False
+        increment_retrying = False
         with unit_of_work() as uow:
             row = uow.ingestion_outbox.get_by_id_for_update(
                 workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
@@ -565,7 +578,7 @@ class WebhookIngestionService:
                     run=run,
                     delivery=delivery,
                 )
-                self._counters.increment_dead_letter()
+                increment_dead_letter = True
             else:
                 uow.ingestion_outbox.mark_dispatch_failed(
                     row,
@@ -574,7 +587,15 @@ class WebhookIngestionService:
                     next_attempt_at=next_attempt,
                     dead_letter=False,
                 )
-                self._counters.increment_retrying()
+                increment_retrying = True
+        # Counter increments happen after the DB transaction commits so that
+        # a rollback cannot leave counters inconsistent with persisted state.
+        # Redis and PostgreSQL cannot share a transaction, so counters remain
+        # best-effort approximations.
+        if increment_dead_letter:
+            self._counters.increment_dead_letter()
+        elif increment_retrying:
+            self._counters.increment_retrying()
         _log_outcome(
             "dispatch_dead_letter" if dead_letter else "dispatch_pending",
             workflow_run_id=claim.workflow_run_id,
@@ -611,8 +632,14 @@ class WebhookIngestionService:
         claim: _DispatchClaim,
         classification: str,
     ) -> tuple[str, _DispatchClaim | None]:
-        """Apply one inspection result; return outcome and any redispatch claim."""
+        """Apply one inspection result; return outcome and any redispatch claim.
 
+        Counter increments for dead_letter outcomes happen after the DB
+        transaction commits so that a rollback cannot leave counters
+        inconsistent with persisted state.
+        """
+
+        increment_dead_letter = False
         with unit_of_work() as uow:
             row = uow.ingestion_outbox.get_by_id_for_update(
                 workspace_id=claim.workspace_id, outbox_id=claim.outbox_id
@@ -647,7 +674,7 @@ class WebhookIngestionService:
                 self._mark_linked_dead_letter(
                     uow, row, error_code="JOB_FAILED", run=run, delivery=delivery
                 )
-                self._counters.increment_dead_letter()
+                increment_dead_letter = True
                 return "dead_letter", None
             if current is not IngestionState.QUEUED:
                 return "stale", None
@@ -684,7 +711,7 @@ class WebhookIngestionService:
                         run=run,
                         delivery=delivery,
                     )
-                    self._counters.increment_dead_letter()
+                    increment_dead_letter = True
                     return "dead_letter", None
                 attempts = claim.attempts + 1
                 row.status = "dispatching"
@@ -716,10 +743,14 @@ class WebhookIngestionService:
                 self._mark_linked_dead_letter(
                     uow, row, error_code=error_code, run=run, delivery=delivery
                 )
-                self._counters.increment_dead_letter()
+                increment_dead_letter = True
                 return "dead_letter", None
 
             return "stale", None
+        # Counter increments after DB transaction commit
+        if increment_dead_letter:
+            self._counters.increment_dead_letter()
+        return "stale", None  # unreachable but keeps type checker happy
 
     def _acknowledge_reconciliation_unavailable(self, claim: _DispatchClaim) -> str:
         delay = min(
@@ -772,6 +803,7 @@ class WebhookIngestionService:
                 )
             except QueueDispatchError as exc:
                 if exc.code == "JOB_ID_CONFLICT":
+                    increment_dead_letter = False
                     with unit_of_work() as uow:
                         row = uow.ingestion_outbox.get_by_id_for_update(
                             workspace_id=claim.workspace_id,
@@ -779,7 +811,10 @@ class WebhookIngestionService:
                         )
                         if row is not None and row.dispatch_lease_token == claim.lease_token:
                             self._mark_linked_dead_letter(uow, row, error_code="JOB_ID_CONFLICT")
-                            self._counters.increment_dead_letter()
+                            increment_dead_letter = True
+                    # Counter increment after DB transaction commit
+                    if increment_dead_letter:
+                        self._counters.increment_dead_letter()
                     counts["dead_letter"] += 1
                 else:
                     outcome = self._acknowledge_reconciliation_unavailable(claim)
@@ -923,6 +958,10 @@ class WebhookIngestionService:
                     uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
                 else:
                     return
+            increment_dead_letter = True
+
+        # Counter increment after DB transaction commit
+        if increment_dead_letter:
             self._counters.increment_dead_letter()
 
         _log_outcome("worker_dead_letter", workflow_run_id=run_uuid)
