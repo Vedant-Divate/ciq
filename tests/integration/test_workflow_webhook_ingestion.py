@@ -30,7 +30,10 @@ from ciq.persistence.models import (
 )
 from ciq.persistence.uow import UnitOfWork
 from ciq.services.observability import IngestionCounter
-from ciq.services.webhook_ingestion import WebhookIngestionService
+from ciq.services.webhook_ingestion import (
+    WebhookIngestionService,
+    WebhookIngestionUnavailable,
+)
 from ciq.workers import tasks as worker_tasks
 from ciq.workers.queue import RedisWorkflowRunDispatcher
 
@@ -2555,3 +2558,229 @@ def test_counter_reset_clears_all(ciq_session_factory, ingestion_setup) -> None:
     service.counters.reset()
     assert service.counters.get_all() == {}
     assert service.counters.get(IngestionCounter.RECEIVED) == 0
+
+
+def test_webhook_counters_oversized_body(ciq_session_factory, ingestion_setup) -> None:
+    """Oversized body: received +1, rejected +1, valid unchanged."""
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    # Body larger than max_webhook_bytes (1 MiB)
+    app_settings = get_settings()
+    oversized = b"x" * (app_settings.max_webhook_bytes + 1)
+    signature = hmac.new(WEBHOOK_SECRET.encode(), oversized, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=oversized,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-oversized",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 413
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0)
+
+
+def test_webhook_counters_missing_server_secret(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    """Missing server webhook secret: received +1, not rejected."""
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    monkeypatch.setattr(get_settings(), "github_webhook_secret", "")
+
+    body = json.dumps(_payload()).encode()
+    signature = hmac.new(b"", body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-no-secret",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 500
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0)
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0)
+
+
+def test_webhook_counters_valid_on_database_failure(
+    ciq_session_factory, ingestion_setup, monkeypatch
+) -> None:
+    """Valid increments even when DB persistence fails (503)."""
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    def fail_receive(**kwargs):
+        raise WebhookIngestionUnavailable("database outage")
+
+    # Monkeypatch the instance method, not the class method
+    monkeypatch.setattr(service, "receive_completed", fail_receive)
+
+    body = json.dumps(_payload()).encode()
+    signature = hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-db-fail",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 503
+    counters_after = service.counters.get_all()
+
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0)
+
+
+def test_dispatch_exhaustion_increments_dead_letter_once(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Exhausted dispatch attempts increment dead_letter once."""
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+
+    response = _post(client, _payload())
+    assert response.status_code == 202
+
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    outbox_id = outbox.id
+    workspace_id = outbox.workspace_id
+
+    # Set dispatch_attempts very high so the row is exhausted on next claim
+    # (default max_attempts is 5; 100 >> 5)
+
+    with UnitOfWork(session, close_on_exit=False) as uow:
+        row = uow.session.get(IngestionOutbox, outbox_id)
+        row.dispatch_attempts = 100
+        row.status = "pending"
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.session.add(row)
+        uow.commit()
+    session.close()
+
+    # Dispatch attempt will find attempts >= max and dead-letter
+    result = service.dispatch_outbox(workspace_id=workspace_id, outbox_id=outbox_id)
+    assert result is False
+
+    counters_after = service.counters.get_all()
+    assert counters_after.get("dead_letter", 0) == counters_before.get("dead_letter", 0) + 1
+
+
+def test_reconciliation_terminal_increments_dead_letter_once(
+    ciq_session_factory, ingestion_setup
+) -> None:
+    """Reconciliation of a terminal job increments dead_letter once."""
+    client, _service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    run_id = UUID(response.json()["workflow_run_id"])
+    session.close()
+
+    # Get actual workspace_id from the outbox row
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    workspace_id = outbox.workspace_id
+    session.close()
+
+    from redis import Redis
+    from rq import Queue
+    from rq.job import JobStatus
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        job = queue.jobs[0]
+        job.set_status(JobStatus.FAILED)
+
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        reconcile_service = WebhookIngestionService(dispatcher=real_dispatcher)
+
+        counters_before = reconcile_service.counters.get_all()
+
+        counts = reconcile_service.reconcile_queued_outbox()
+        assert counts["dead_letter"] == 1
+
+        counters_after = reconcile_service.counters.get_all()
+        assert counters_after.get("dead_letter", 0) == counters_before.get("dead_letter", 0) + 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+
+
+def test_repeated_terminal_callback_increments_once(ciq_session_factory, ingestion_setup) -> None:
+    """Repeated worker terminal callback increments dead_letter once total."""
+    client, service, _dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    _seed_workspace(session)
+    session.close()
+
+    response = _post(client, _payload())
+    run_id = UUID(response.json()["workflow_run_id"])
+    session.close()
+
+    # Get actual workspace_id from the outbox row
+    session = ciq_session_factory()
+    outbox = _only(session, IngestionOutbox)
+    workspace_id = outbox.workspace_id
+    session.close()
+
+    from ciq.workers import tasks as worker_tasks
+
+    class FakeJob:
+        args = (str(workspace_id), str(run_id))
+        should_retry = False
+
+    counters_before = service.counters.get_all()
+
+    # First callback
+    worker_tasks.mark_workflow_run_dead_letter(FakeJob(), None)
+    counters_after_first = service.counters.get_all()
+    assert counters_after_first.get("dead_letter", 0) == counters_before.get("dead_letter", 0) + 1
+
+    # Second callback for same run - should not increment again
+    worker_tasks.mark_workflow_run_dead_letter(FakeJob(), None)
+    counters_after_second = service.counters.get_all()
+    assert counters_after_second.get("dead_letter", 0) == counters_after_first.get("dead_letter", 0)

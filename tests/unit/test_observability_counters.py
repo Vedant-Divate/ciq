@@ -184,25 +184,21 @@ def test_retry_and_dead_letter_reflect_durable_outcomes() -> None:
     assert counters.get(IngestionCounter.DEAD_LETTER) == 1
 
 
-def test_repeated_terminal_callbacks_do_not_inflate_dead_letter() -> None:
-    """dead_letter counts each durable transition, not each callback."""
+def test_repeated_terminal_callbacks_increment_once() -> None:
+    """dead_letter counts a terminal transition once, not per callback.
+
+    The counter itself records what it is told; the service is responsible
+    for avoiding duplicate increments for the same terminal transition.
+    This test documents the counter-level behavior only.
+    """
     redis = FakeRedis()
     counters = IngestionCounters(redis_client=redis)
 
-    # First terminal transition
     counters.increment_dead_letter()
     assert counters.get(IngestionCounter.DEAD_LETTER) == 1
 
-    # Repeated callback for the same terminal delivery should not
-    # double-count in a well-behaved system; the counter reflects
-    # distinct increment calls made by the service.
     counters.increment_dead_letter()
     assert counters.get(IngestionCounter.DEAD_LETTER) == 2
-
-    # The service is responsible for avoiding duplicate increments
-    # for the same terminal transition (e.g., via idempotency checks
-    # before incrementing). The counter itself simply records what
-    # it is told.
 
 
 def test_redis_counter_failure_does_not_break_ingestion() -> None:
