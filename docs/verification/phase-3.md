@@ -301,7 +301,8 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   tunnel to the local FastAPI endpoint. The delivery passed HMAC verification,
   was accepted, persisted to PostgreSQL, dispatched to Redis/RQ, and claimed by
   the Windows `SimpleWorker`. Sanitized delivery metadata: delivery ID
-  `a1b2c3d4-e5f6-7890-abcd-ef1234567890` (sanitized), event `workflow_run`,
+  `[REDACTED_PLACEHOLDER]` (the real `X-GitHub-Delivery` UUID is retained in
+  local audit records but not committed to the repository), event `workflow_run`,
   action `completed`, conclusion `failure`.
 - The simulator script was executed with `--help` and with synthetic payloads
   against the local API.
@@ -332,6 +333,61 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - MVP worker/recovery command:
   `uv run python -m ciq.workers.worker` (starts RQ execution plus the
   PostgreSQL outbox recovery thread).
+
+## Observability Counters
+
+Seven aggregate counters are maintained in a Redis hash (`ciq:webhook:counters`)
+via atomic `HINCRBY` operations. Counter failures are best-effort and never
+break webhook acknowledgement, worker execution, or state transitions.
+
+| Counter | Meaning | When incremented |
+|---------|---------|------------------|
+| `received` | Every request reaching the webhook receiver | Before any rejection logic |
+| `valid` | Valid signed + structurally valid webhook | After HMAC + JSON + payload validation all pass |
+| `rejected` | Invalid signature, oversized body, malformed/rejected payload | On signature failure, 413, invalid JSON, non-object payload, missing delivery ID, failed field validation |
+| `duplicate` | Duplicate delivery ID or duplicate (repository, run, attempt) | On duplicate receipt |
+| `queued` | Successful effective queue dispatch to Redis/RQ | After DB transaction acknowledges dispatch (immediate path and recovery path) |
+| `retrying` | Failed dispatch with retry state durably persisted | After DB transaction records retryable failure |
+| `dead_letter` | Durable transition into terminal dead-letter state | After DB transaction records terminal failure |
+
+### Counter semantics notes
+
+- Counters are intentionally approximate: Redis and PostgreSQL cannot
+  participate in a single transaction, so a counter may be incremented even if
+  the enclosing database transaction later rolls back.
+- Counter increments for `retrying` and `dead_letter` happen **after** the
+  enclosing DB transaction commits, so a rollback cannot leave counters
+  inconsistent with persisted state.
+- Counter keys are fixed and low-cardinality only. No workspace IDs,
+  repository names, delivery IDs, workflow IDs, raw error text, or log
+  contents are used as counter keys.
+- Counters are shared across API and worker processes via a single injected
+  `IngestionCounters` instance.
+- Counters reset when Redis is cleared or restarted. No metrics endpoint or
+  dashboard is exposed (Phase 8 follow-up).
+
+### Counter test evidence
+
+Unit tests (`tests/unit/test_observability_counters.py`, 15 tests) prove:
+- All seven counter values increment correctly and can be read back
+- Invalid signatures increment `received`/`rejected` but not `valid`
+- Malformed payloads do not count as `valid`
+- Duplicate deliveries increment `duplicate`
+- Immediate dispatch increments `queued`
+- Recovery dispatch after a previous failure increments `queued`
+- Retry and dead-letter counts reflect durable state outcomes
+- Redis counter failure/timeout does not break ingestion or worker processing
+- Counter keys remain fixed and low-cardinality
+
+Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove:
+- Invalid signature via HTTP: `received++`, `rejected++`, `valid` unchanged
+- Malformed payload via HTTP: `received++`, `rejected++`, `valid` unchanged
+- Duplicate delivery: `duplicate++`
+- Successful immediate dispatch: `queued++`
+- Recovery dispatch after failure: `queued++`
+- Counter hash contains only the seven fixed field names
+- `reset()` clears all counter values
+
 
 ## Security/privacy checks
 

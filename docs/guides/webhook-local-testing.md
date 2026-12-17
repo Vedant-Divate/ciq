@@ -6,7 +6,7 @@ This guide explains how to test the CIQ GitHub webhook endpoint locally using a 
 
 - Docker and Docker Compose installed
 - A GitHub App configured with the CIQ webhook URL
-- The CIQ webhook secret configured in `.env.local`
+- The CIQ webhook secret configured in `.env`
 - PostgreSQL and Redis running via Docker Compose
 
 ## 1. Start Local Services
@@ -48,7 +48,7 @@ If you previously ran Phase 0/2 setup, you may already have:
 
 1. Start the API:
    ```bash
-   uv run python -m ciq.api.app
+   uv run uvicorn ciq.api.app:app --host 127.0.0.1 --port 8000
    ```
 2. Complete GitHub OAuth flow at `http://localhost:8000/api/auth/github/start`
 3. Select installation and enable monitoring for a test repository
@@ -84,10 +84,10 @@ with unit_of_work() as uow:
 
 ## 4. Configure Webhook Secret
 
-Create `.env.local` with your webhook secret (never commit this file):
+Create `.env` with your webhook secret (never commit this file):
 
 ```bash
-# .env.local
+# .env
 CIQ_GITHUB_WEBHOOK_SECRET=your-webhook-secret-from-github-app-settings
 CIQ_DATABASE_URL=postgresql+psycopg://ciq:ciq-local-only@localhost:55432/ciq
 CIQ_REDIS_URL=redis://localhost:6379/0
@@ -97,7 +97,7 @@ CIQ_REDIS_URL=redis://localhost:6379/0
 
 ```bash
 # Terminal 1: Start the FastAPI application
-uv run python -m ciq.api.app
+uv run uvicorn ciq.api.app:app --host 127.0.0.1 --port 8000
 ```
 
 The API will be available at `http://localhost:8000`.
@@ -134,7 +134,7 @@ cloudflared tunnel --url http://localhost:8000
 In your GitHub App settings (https://github.com/settings/apps/YOUR_APP_NAME):
 
 1. **Webhook URL**: Set to your tunnel URL (e.g., `https://smee.io/YOUR_CHANNEL_ID`)
-2. **Webhook Secret**: Copy this to your `.env.local` as `CIQ_GITHUB_WEBHOOK_SECRET`
+2. **Webhook Secret**: Copy this to your `.env` as `CIQ_GITHUB_WEBHOOK_SECRET`
 3. **Events**: Subscribe to `Workflow runs` (select `workflow_run`)
 4. **Save changes**
 
