@@ -33,6 +33,7 @@ from ciq.integrations.github.workflow_run import (
     WorkflowRunPayloadError,
     parse_workflow_run_completed,
 )
+from ciq.services.observability import get_ingestion_counters
 from ciq.services.webhook_ingestion import (
     WebhookIngestionService,
     WebhookIngestionUnavailable,
@@ -108,6 +109,7 @@ def _handle_workflow_run(
     raw_body: bytes,
     delivery_id: str | None,
     action: str | None,
+    counters,
 ) -> JSONResponse:
     if action != "completed":
         return _ack_response(
@@ -118,6 +120,7 @@ def _handle_workflow_run(
             reason="UNSUPPORTED_ACTION",
         )
     if not delivery_id:
+        counters.increment_rejected()
         raise ApiError(
             "INVALID_PAYLOAD",
             "Webhook delivery ID is required",
@@ -127,6 +130,7 @@ def _handle_workflow_run(
     try:
         event = parse_workflow_run_completed(payload)
     except WorkflowRunPayloadError as exc:
+        counters.increment_rejected()
         raise ApiError(
             "INVALID_PAYLOAD",
             "Webhook payload is missing or has invalid required fields",
@@ -148,6 +152,16 @@ def _handle_workflow_run(
             503,
         ) from exc
 
+    # Increment counters based on receipt outcome
+    if receipt.outcome == "duplicate":
+        counters.increment_duplicate()
+    elif receipt.outcome == "ignored":
+        # Ignored deliveries (unknown installation, inactive workspace,
+        # etc.) are valid but not queued
+        pass
+    elif receipt.outcome == "accepted":
+        pass  # Will increment queued or retrying/dead_letter below
+
     status = receipt.outcome
     if receipt.outbox_id is not None and receipt.workspace_id is not None:
         dispatched = ingestion_service.dispatch_outbox(
@@ -155,7 +169,12 @@ def _handle_workflow_run(
             outbox_id=receipt.outbox_id,
         )
         if receipt.outcome == "accepted":
-            status = "queued" if dispatched else "accepted"
+            if dispatched:
+                status = "queued"
+                counters.increment_queued()
+            else:
+                status = "accepted"
+                counters.increment_retrying()
     return _ack_response(
         status=status,
         event="workflow_run",
@@ -195,13 +214,19 @@ async def github_webhook(
             500,
         )
 
+    counters = get_ingestion_counters()
+    counters.increment_received()
+
     signature = request.headers.get("x-hub-signature-256")
     if not verify_signature(raw_body, signature, settings.github_webhook_secret):
+        counters.increment_rejected()
         raise ApiError(
             "INVALID_SIGNATURE",
             "Webhook signature verification failed",
             401,
         )
+
+    counters.increment_valid()
 
     event = request.headers.get("x-github-event")
     delivery_id = request.headers.get("x-github-delivery")
@@ -209,8 +234,10 @@ async def github_webhook(
     try:
         payload = json.loads(raw_body or b"{}")
     except json.JSONDecodeError as exc:
+        counters.increment_rejected()
         raise ApiError("INVALID_PAYLOAD", "Webhook payload is not valid JSON", 400) from exc
     if not isinstance(payload, dict):
+        counters.increment_rejected()
         raise ApiError("INVALID_PAYLOAD", "Webhook payload must be a JSON object", 400)
 
     action = str(payload.get("action") or "") or None
@@ -223,6 +250,7 @@ async def github_webhook(
             raw_body=raw_body,
             delivery_id=delivery_id,
             action=action,
+            counters=counters,
         )
 
     if event not in SUPPORTED_EVENTS or installation_id is None:

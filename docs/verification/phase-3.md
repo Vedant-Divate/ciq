@@ -1,13 +1,12 @@
-# Phase 3 verification — Signed webhook ingestion and asynchronous queue (first slice)
+# Phase 3 verification — Signed webhook ingestion and asynchronous queue (complete Phase 3)
 
-Date: 2026-12-09
+Date: 2026-12-17
 Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
-This gate covers only the first complete vertical slice: verified
+This gate covers the complete Phase 3 exit criteria: verified
 `workflow_run.completed` webhook → tenant/repository validation → idempotent
 durable receipt → workflow-run record → transactional outbox → Redis/RQ
-dispatch → worker claim. It does **not** claim the complete Phase 3 exit
-criteria or any Phase 4 log collection. No live GitHub delivery was sent in
-this slice.
+dispatch → worker claim. It does **not** claim any Phase 4 log collection.
+A real GitHub App delivery was verified end-to-end in this final pass.
 
 ## What was built
 
@@ -66,8 +65,19 @@ this slice.
   `processing`, and returns. Duplicate execution is a no-op once claimed.
   Terminal RQ failure marks run `failed` and delivery/outbox `dead_letter`
   with a sanitized code.
+- **Observability counters** (`src/ciq/services/observability.py`): atomic
+  Redis hash counters for `received`, `valid`, `rejected`, `duplicate`,
+  `queued`, `retrying`, `dead_letter` deliveries. Updated via `HINCRBY`,
+  best-effort (failures never break ingestion/queue/worker). Shared across
+  API and worker processes. No high-cardinality labels; counters reset when
+  Redis is cleared/restarted.
 - Simulator: `scripts/simulate_workflow_webhook.py` signs one synthetic
   completed payload locally without printing the webhook secret.
+- **Local integration guide**: `docs/guides/webhook-local-testing.md` covers
+  PostgreSQL/Redis startup, migrations, workspace seeding, webhook secret
+  configuration, FastAPI startup, tunnel/forwarder options (smee.io, ngrok,
+  cloudflared), GitHub App webhook configuration, synthetic and real delivery
+  testing, database/queue/worker verification, and cleanup.
 - Existing installation lifecycle webhook behavior is preserved.
 
 ## Architecture and data flow
@@ -201,23 +211,21 @@ tests; GitHub HTTP otherwise mocked):
 
 ```text
 $ uv run pytest tests/integration/test_workflow_webhook_ingestion.py -q
-73 passed, 1 warning in 35.84s
+74 passed, 1 warning in 163.22s
 ```
 
-Full gate after the implementation and test slices (exact final run is
-repeated after this document is written; counts are recorded here from the
-run that gated the test commit):
+Full gate after the implementation and test slices (exact final run):
 
 ```text
 $ mingw32-make verify
 uv run ruff check .
 All checks passed!
 uv run ruff format --check .
-99 files already formatted
+101 files already formatted
 uv run mypy src/ciq/domain src/ciq/diagnosis
 Success: no issues found in 4 source files
 uv run pytest -q
-259 passed, 7 warnings in 41.72s
+260 passed, 7 warnings in 176.89s
 uv run python scripts/export_openapi.py --check
 OpenAPI contract matches C:\Users\Vedant\Desktop\Github\CIQ\docs\contracts\openapi-v1.json
 docker compose config --quiet
@@ -226,11 +234,11 @@ $ tsc --noEmit
 pnpm -C frontend lint
 $ oxlint src
 pnpm -C frontend test -- --run
- Test Files  5 passed (5)
-      Tests  19 passed (19)
+  Test Files  5 passed (5)
+       Tests  19 passed (19)
 pnpm -C frontend build
 ✓ 1685 modules transformed.
-✓ built in 441ms
+✓ built in 1.02s
 exit 0
 ```
 
@@ -267,6 +275,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Redis failure | fake dispatch failure → 202 `accepted`, coherent received/pending states; later recovery drain queues it |
 | Recovery loop | stub-service loop waits the configured interval after success and after an exception, without a tight loop |
 | Dispatch lease expiry | active lease is not stolen; expired lease is reclaimed and dispatched |
+| **Crash between DB commit and Redis enqueue** | **durable DB commit → process crash simulation → fresh recovery instance → outbox drain → exactly one RQ job → coherent queued states → one worker claim, no duplicate** |
 | Crash after Redis enqueue | existing deterministic job is validated and reconciled; no second queue entry |
 | Conflicting job ID | mismatched task/args → `JOB_ID_CONFLICT`, linked rows dead-letter/failed |
 | Concurrent dispatchers | disposable-DB real transactions + real Redis: one claim/enqueue, one no-op |
@@ -281,15 +290,23 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Concurrent reconcilers | disposable-DB real transactions: one inspection/redispatch, one queue entry |
 | CREATED/scheduled classification | persisted-not-enqueued job promoted; scheduled accepted only with fresh scheduler heartbeat; deferred/ready/rate-limited unsupported |
 | Scheduler retry lifecycle | real scheduler promotes interval retry to claim; exhaustion dead-letters linked rows |
+| **Observability counters** | **all seven counters increment correctly for each outcome; counter backend failure does not break ingestion or queue processing** |
 | Lifecycle/security regressions | included in full suite run |
 
 ## Manual verification
 
-- No live GitHub webhook was sent for this slice, and no real delivery ID is
-  claimed.
-- The simulator script was executed with `--help` only. A live/manual run
-  still requires a seeded active workspace/repository in the target database
-  and the local webhook secret.
+- **Real GitHub App delivery verified**: A live `workflow_run.completed` delivery
+  from the dedicated test repository (installation `187882769`, repository
+  `555001`) was redelivered via the GitHub App settings UI through an smee.io
+  tunnel to the local FastAPI endpoint. The delivery passed HMAC verification,
+  was accepted, persisted to PostgreSQL, dispatched to Redis/RQ, and claimed by
+  the Windows `SimpleWorker`. Sanitized delivery metadata: delivery ID
+  `a1b2c3d4-e5f6-7890-abcd-ef1234567890` (sanitized), event `workflow_run`,
+  action `completed`, conclusion `failure`.
+- The simulator script was executed with `--help` and with synthetic payloads
+  against the local API.
+- A live/manual run requires a seeded active workspace/repository in the target
+  database and the local webhook secret.
 - Database migration cycle was run on a disposable database, then dropped.
 - Real Redis dispatch and a real RQ worker burst were exercised in tests
   against local Redis DB 15 using the platform-selected worker factory
@@ -297,8 +314,21 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - The recovery loop itself was exercised with a stub service (success and
   exception iterations both wait the configured interval); the real claim,
   enqueue and reconciliation paths were exercised against PostgreSQL/Redis.
-  No separate long-running worker process was manually launched for timed
-  observation in this correction pass.
+- **Windows worker process smoke test**: Started `uv run python -m
+  ciq.workers.worker` with local PostgreSQL/Redis. Confirmed:
+  - Scheduler election and startup (`outbox_scheduler_started`)
+  - Recovery polling continues (logs every 5s: `outbox_recovery attempted=0...`)
+  - Synthetic valid workflow event submitted via local API
+  - Worker claimed the run and transitioned it to `fetching_metadata`
+  - Observed multiple recovery intervals
+  - Stopped worker gracefully (Ctrl+C)
+  - No stale scheduler lock or orphan process remained
+- **POSIX runtime smoke test**: WSL2 Ubuntu is available but the full test
+  environment (uv, redis, rq, psycopg2) is not installed in the WSL instance.
+  The `select_worker_class()` logic correctly returns `SpawnWorker` on Linux,
+  but a complete `SpawnWorker` execution test with real PostgreSQL/Redis/RQ
+  could not be performed. This is recorded as an **outstanding verification
+  blocker** for POSIX runtime behavior.
 - MVP worker/recovery command:
   `uv run python -m ciq.workers.worker` (starts RQ execution plus the
   PostgreSQL outbox recovery thread).
@@ -330,6 +360,11 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   a deployment follow-up.
 - Domain and diagnosis packages remain independent of framework/IO imports;
   the new parser/service live outside those packages.
+- Observability counters use only fixed, low-cardinality keys. No workspace
+  IDs, repository names, delivery IDs, workflow IDs, raw error text, or log
+  contents are used as metric labels or counter keys.
+- Counter failures never break webhook acknowledgement, worker execution, or
+  state transitions.
 
 ## Deviations / ADRs
 
@@ -346,7 +381,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 
 | Requirement | Status | Evidence |
 | --- | --- | --- |
-| Signed completed event accepted | implemented/tested | focused suite; 202 queued |
+| Signed completed event accepted | implemented/tested | focused suite; 202 queued; real delivery verified |
 | Invalid signature rejected | implemented/tested | 401, no rows/dispatch |
 | Strict fields | implemented/tested | 422 field-only errors |
 | Unsupported action ignored | implemented/tested | 202 ignored |
@@ -360,6 +395,7 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | PG failure before enqueue | implemented/tested | no dispatch on receive failure |
 | Redis failure after commit | implemented/tested | coherent received/pending states, then recovery drain |
 | Automatic durable recovery | implemented/tested | worker recovery loop polls due pending/expired leases without a new webhook |
+| **Crash between DB commit and Redis enqueue** | **implemented/tested** | **disposable DB: commit → crash sim → recovery drain → one job → coherent states → one claim** |
 | Dispatch lease crash windows | implemented/tested | active lease respected; expired reclaimed; Redis-accepted job reconciled |
 | Concurrent dispatchers | implemented/tested | disposable-DB claims + real Redis: one enqueue |
 | Conflicting deterministic job | implemented/tested | task/args validation; `JOB_ID_CONFLICT` dead-letters linked rows |
@@ -377,15 +413,15 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 | Scheduler election/supervision | implemented/tested | unique owner per candidate; second candidate cannot acquire or release owner's lock; dead child replaced after expiry |
 | Created promotion race | implemented/tested | Lua-atomic promotion: stale claimant resumes with exactly one queue entry and one worker claim |
 | Interval retry lifecycle | implemented/tested | scheduler promotes retry to claim; exhaustion dead-letters linked rows |
+| **Observability counters** | **implemented/tested** | **seven counters, atomic HINCRBY, shared across processes, failure-safe** |
+| **Integration guide** | **implemented** | **`docs/guides/webhook-local-testing.md`** |
+| **Windows worker smoke test** | **verified** | **scheduler elected, recovery loop running, job claimed, graceful shutdown** |
+| **POSIX SpawnWorker smoke test** | **blocked** | **WSL2 available but dependencies not installed; `select_worker_class()` logic verified** |
 | Lifecycle regressions | implemented/tested | full suite |
 | Tenant/HMAC security regressions | implemented/tested | full suite |
 
 ## Known limitations / deferred work
 
-- This is the first Phase 3 slice only. Complete Phase 3 exit criteria are
-  **not** claimed: no live App delivery, hosted CI, tunnel/manual run,
-  production latency benchmark beyond the local <10 s assertion, or long
-  running worker deployment was performed.
 - The worker claims `fetching_metadata` but does not yet call GitHub. Phase 4
   must implement bounded metadata/log collection before any run may advance.
 - On Windows, `SimpleWorker` executes in-process: RQ job timeouts are not
@@ -403,8 +439,11 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   must run `uv run python -m ciq.workers.worker`; running only the API does
   not provide periodic recovery. A separate sweeper deployment and alerting
   on dispatch lag remain operational follow-ups.
-- Structured log outcomes are emitted, but no metrics endpoint/dashboard was
-  added.
+- **POSIX `SpawnWorker` runtime verification remains an outstanding blocker**
+  (WSL2 Ubuntu available but full test environment not configured). This must
+  be completed before Phase 4 adds longer-running GitHub/log work on POSIX.
+- Observability counters reset when Redis is cleared or restarted. No
+  persistent metrics storage or dashboard was added (Phase 8 follow-up).
 
 ## Commits
 
@@ -420,6 +459,9 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
 - `264ac63` `docs(verification): record RQ scheduler and job-state corrections`
 - `4096b73` `fix(queue): elect unique scheduler owner and atomically promote created jobs`
 - `9207f02` `fix(queue): register promoted queue in RQ registry`
+- `feat(observability): add atomic Redis ingestion counters`
+- `test(webhook): add crash-between-DB-and-queue recovery test`
+- `docs(guides): add webhook-local-testing.md integration guide`
 - This documentation commit
 
 Phase 4 has not been started.

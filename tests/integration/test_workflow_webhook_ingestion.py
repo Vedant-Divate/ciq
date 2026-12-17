@@ -2190,3 +2190,155 @@ def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None
             )
             conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
         admin_engine.dispose()
+
+
+def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypatch) -> None:
+    """Crash after durable DB commit but before Redis enqueue is recovered by outbox drain.
+
+    This test exercises the exact crash window where:
+    1. A valid completed event is durably committed to PostgreSQL (webhook delivery, workflow run,
+       and ingestion_outbox row with status='pending')
+    2. Process terminates AFTER the transaction commits but BEFORE Redis dispatch begins
+    3. A fresh ingestion/recovery service instance starts
+    4. The normal recovery drain runs without another webhook delivery
+    5. The existing outbox row is dispatched to Redis
+    6. Exactly one deterministic RQ job exists
+    7. Linked delivery/run/outbox states are coherent
+    8. One worker claim succeeds, no duplicate processing
+    """
+    from redis import Redis
+    from rq import Queue
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    import ciq.persistence.uow as uow_module
+    from ciq.integrations.github.workflow_run import parse_workflow_run_completed
+    from ciq.persistence.models import Base, IngestionOutbox, WebhookDelivery, WorkflowRun
+    from ciq.services.webhook_ingestion import WebhookIngestionService
+    from ciq.workers.queue import RedisWorkflowRunDispatcher
+    from ciq.workers.worker import build_worker
+
+    db_name = "ciq_phase3_crash_window"
+    admin_engine = create_engine(
+        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+        isolation_level="AUTOCOMMIT",
+    )
+    with admin_engine.connect() as conn:
+        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        conn.execute(text(f"CREATE DATABASE {db_name}"))
+    admin_engine.dispose()
+
+    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    Base.metadata.create_all(engine)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
+
+    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client.flushdb()
+    try:
+        # --- Step 1: Seed workspace in the disposable DB ---
+        seed_session = maker()
+        _workspace_id, _ = _seed_workspace(seed_session)
+        seed_session.close()
+
+        # --- Step 2: Receive a valid webhook (this commits to PostgreSQL) ---
+        # Use a FakeDispatcher that NEVER actually enqueues to Redis
+        class NeverEnqueueDispatcher:
+            def find_existing_workflow_run_job(self, **kwargs):
+                return None
+
+            def enqueue_workflow_run(self, **kwargs):
+                raise AssertionError("Dispatch should not happen during receive")
+
+        seed_service = WebhookIngestionService(dispatcher=NeverEnqueueDispatcher())
+        parsed_event = parse_workflow_run_completed(_payload())
+        receipt = seed_service.receive_completed(
+            event=parsed_event,
+            delivery_id="delivery-crash-window",
+            payload_sha256="f" * 64,
+        )
+        assert receipt.outcome == "accepted"
+        assert receipt.outbox_id is not None
+        assert receipt.workflow_run_id is not None
+        assert receipt.workspace_id is not None
+
+        # Verify DB state: pending outbox, received delivery, received run
+        check_session = maker()
+        outbox = check_session.get(IngestionOutbox, receipt.outbox_id)
+        delivery = check_session.get(WebhookDelivery, receipt.webhook_delivery_pk)
+        run = check_session.get(WorkflowRun, receipt.workflow_run_id)
+        assert outbox.status == "pending"
+        assert outbox.dispatch_attempts == 0
+        assert delivery.status == "received"
+        assert run.ingestion_status == "received"
+        check_session.close()
+
+        # --- CRASH SIMULATION ---
+        # At this point the process would have crashed. The DB has the pending outbox row
+        # but Redis has NOTHING (no enqueue ever happened).
+
+        # --- Step 3: Fresh service instance (simulating process restart) ---
+        real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
+        recovery_service = WebhookIngestionService(dispatcher=real_dispatcher)
+
+        # --- Step 4: Run recovery drain (no new webhook delivery) ---
+        drain_counts = recovery_service.drain_pending_outbox()
+
+        # --- Step 5: Verify outbox was dispatched ---
+        assert drain_counts["queued"] == 1
+        assert drain_counts["dead_letter"] == 0
+
+        # --- Step 6: Verify exactly one deterministic RQ job exists ---
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        assert queue.count == 1
+        job_ids = redis_client.lrange(queue.key, 0, -1)
+        expected_job_id = f"workflow-run-{receipt.workflow_run_id}"
+        assert job_ids.count(expected_job_id.encode()) == 1
+
+        # --- Step 7: Verify linked DB states are coherent (queued) ---
+        check_session = maker()
+        outbox = check_session.get(IngestionOutbox, receipt.outbox_id)
+        delivery = check_session.get(WebhookDelivery, receipt.webhook_delivery_pk)
+        run = check_session.get(WorkflowRun, receipt.workflow_run_id)
+        assert outbox.status == "queued"
+        assert outbox.dispatch_attempts == 1
+        assert outbox.job_id == expected_job_id
+        assert delivery.status == "queued"
+        assert run.ingestion_status == "queued"
+        check_session.close()
+
+        # --- Step 8: Worker claims the job exactly once ---
+        worker = build_worker(connection=redis_client)
+        worker.work(burst=True)
+
+        # Verify worker claim transition
+        check_session = maker()
+        outbox = check_session.get(IngestionOutbox, receipt.outbox_id)
+        delivery = check_session.get(WebhookDelivery, receipt.webhook_delivery_pk)
+        run = check_session.get(WorkflowRun, receipt.workflow_run_id)
+        assert outbox.status == "processing"
+        assert outbox.processing_attempts == 1
+        assert delivery.status == "processing"
+        assert run.ingestion_status == "fetching_metadata"
+        check_session.close()
+
+        # Verify no duplicate queue entries or processing (job is moved to finished registry)
+        # Queue count is 0 after job completion - this is expected
+        assert queue.count == 0
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+        engine.dispose()
+        admin_engine = create_engine(
+            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+            isolation_level="AUTOCOMMIT",
+        )
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": db_name},
+            )
+            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        admin_engine.dispose()

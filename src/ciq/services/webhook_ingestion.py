@@ -20,6 +20,7 @@ from ciq.config import get_settings
 from ciq.domain.types import IngestionState, is_valid_transition, now_utc
 from ciq.integrations.github.workflow_run import WorkflowRunCompletedEvent
 from ciq.persistence.uow import unit_of_work
+from ciq.services.observability import IngestionCounter, get_ingestion_counters
 from ciq.workers.queue import (
     QueueDispatchError,
     RedisWorkflowRunDispatcher,
@@ -28,7 +29,7 @@ from ciq.workers.queue import (
 
 logger = logging.getLogger(__name__)
 
-_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0_]{0,63}$")
 
 
 class WebhookIngestionUnavailable(RuntimeError):
@@ -74,9 +75,14 @@ def _safe_error_code(value: str | None) -> str:
 class WebhookIngestionService:
     """Application service for verified workflow-run webhook deliveries."""
 
-    def __init__(self, dispatcher: WorkflowRunDispatcher | None = None) -> None:
+    def __init__(
+        self,
+        dispatcher: WorkflowRunDispatcher | None = None,
+        counters: IngestionCounter | None = None,
+    ) -> None:
         self._dispatcher = dispatcher
         self._settings = get_settings()
+        self._counters = counters or get_ingestion_counters()
 
     # -- receipt ---------------------------------------------------------
 
@@ -559,6 +565,7 @@ class WebhookIngestionService:
                     run=run,
                     delivery=delivery,
                 )
+                self._counters.increment_dead_letter()
             else:
                 uow.ingestion_outbox.mark_dispatch_failed(
                     row,
@@ -567,6 +574,7 @@ class WebhookIngestionService:
                     next_attempt_at=next_attempt,
                     dead_letter=False,
                 )
+                self._counters.increment_retrying()
         _log_outcome(
             "dispatch_dead_letter" if dead_letter else "dispatch_pending",
             workflow_run_id=claim.workflow_run_id,
@@ -639,6 +647,7 @@ class WebhookIngestionService:
                 self._mark_linked_dead_letter(
                     uow, row, error_code="JOB_FAILED", run=run, delivery=delivery
                 )
+                self._counters.increment_dead_letter()
                 return "dead_letter", None
             if current is not IngestionState.QUEUED:
                 return "stale", None
@@ -675,6 +684,7 @@ class WebhookIngestionService:
                         run=run,
                         delivery=delivery,
                     )
+                    self._counters.increment_dead_letter()
                     return "dead_letter", None
                 attempts = claim.attempts + 1
                 row.status = "dispatching"
@@ -706,6 +716,7 @@ class WebhookIngestionService:
                 self._mark_linked_dead_letter(
                     uow, row, error_code=error_code, run=run, delivery=delivery
                 )
+                self._counters.increment_dead_letter()
                 return "dead_letter", None
 
             return "stale", None
@@ -768,6 +779,7 @@ class WebhookIngestionService:
                         )
                         if row is not None and row.dispatch_lease_token == claim.lease_token:
                             self._mark_linked_dead_letter(uow, row, error_code="JOB_ID_CONFLICT")
+                            self._counters.increment_dead_letter()
                     counts["dead_letter"] += 1
                 else:
                     outcome = self._acknowledge_reconciliation_unavailable(claim)
@@ -911,5 +923,6 @@ class WebhookIngestionService:
                     uow.workflow_runs.update_ingestion_status(run, str(IngestionState.FAILED))
                 else:
                     return
+            self._counters.increment_dead_letter()
 
         _log_outcome("worker_dead_letter", workflow_run_id=run_uuid)
