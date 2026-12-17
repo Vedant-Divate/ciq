@@ -352,12 +352,15 @@ break webhook acknowledgement, worker execution, or state transitions.
 
 ### Counter semantics notes
 
-- Counters are intentionally approximate: Redis and PostgreSQL cannot
-  participate in a single transaction, so a counter may be incremented even if
-  the enclosing database transaction later rolls back.
-- Counter increments for `retrying` and `dead_letter` happen **after** the
-  enclosing DB transaction commits, so a rollback cannot leave counters
-  inconsistent with persisted state.
+- Request-level counters (`received`, `valid`, `rejected`) describe request
+  processing stages and are not tied to a database transaction.
+- Durable-outcome counters (`queued`, `retrying`, `dead_letter`) are
+  incremented only after the corresponding database state transition commits.
+  Because database commits and Redis counter increments are separate
+  operations (they cannot participate in one transaction), a process crash or
+  Redis failure after a successful database commit can cause an undercount,
+  never a false increment. A database rollback never produces a
+  `retrying`/`dead_letter`/`queued` increment.
 - Counter keys are fixed and low-cardinality only. No workspace IDs,
   repository names, delivery IDs, workflow IDs, raw error text, or log
   contents are used as counter keys.
@@ -370,7 +373,7 @@ break webhook acknowledgement, worker execution, or state transitions.
 
 ### Counter test evidence
 
-Unit tests (`tests/unit/test_observability_counters.py`, 15 tests) prove:
+Unit tests (`tests/unit/test_observability_counters.py`, 22 tests) prove:
 - All seven counter values increment correctly and can be read back
 - Invalid signatures increment `received`/`rejected` but not `valid`
 - Malformed payloads do not count as `valid`
