@@ -4,14 +4,38 @@ Counters are stored in a Redis hash with fixed field names and updated via
 atomic HINCRBY operations. Counter failures never break webhook acknowledgement,
 worker execution, or state transitions.
 
-Counters:
-- received: every webhook delivery that reaches the ingestion endpoint
-- valid: HMAC-verified deliveries that pass tenant/repository validation
-- rejected: deliveries with invalid signatures or malformed payloads
-- duplicate: duplicate delivery IDs or duplicate run/attempt combinations
-- queued: deliveries successfully dispatched to Redis/RQ
-- retrying: dispatch attempts that failed and will be retried
-- dead_letter: deliveries that exhausted dispatch attempts or hit conflicts
+Counter semantics (exactly once per delivery outcome where practical):
+
+- ``received``: every request that reaches the webhook receiver, including
+  requests subsequently rejected (oversized body, invalid signature,
+  malformed payload). Incremented first, before any rejection logic.
+- ``valid``: a webhook that passes raw-body HMAC-SHA256 verification AND
+  structurally valid JSON/payload parsing. Incremented only after both
+  conditions pass. An invalid signature or malformed payload never counts
+  as valid.
+- ``rejected``: invalid signature, oversized body, or malformed/rejected
+  payload (invalid JSON, non-object payload, missing delivery ID, failed
+  field validation).
+- ``duplicate``: duplicate delivery ID or duplicate (repository, run,
+  attempt) combination.
+- ``queued``: successful effective queue dispatch to Redis/RQ. Includes both
+  immediate dispatch in the webhook request path and recovery dispatch after
+  a previous failure/outage.
+- ``retrying``: a dispatch attempt that failed and had its retry state
+  durably persisted (outbox returned to ``pending`` with backoff).
+- ``dead_letter``: a durable transition into terminal dead-letter state
+  (exhausted dispatch attempts, deterministic job conflict, or terminal RQ
+  job status).
+
+Counters are intentionally approximate: Redis and PostgreSQL cannot
+participate in a single transaction, so a counter may be incremented even if
+the enclosing database transaction later rolls back. Counter operations are
+best-effort — any Redis error is logged and swallowed. Counters share fixed,
+low-cardinality keys only; no workspace IDs, repository names, delivery IDs,
+workflow IDs, raw error text, or log contents are used as counter keys.
+
+Counters are stored in Redis and reset when Redis is cleared or restarted.
+No metrics endpoint or dashboard is exposed.
 """
 
 from __future__ import annotations
@@ -46,13 +70,19 @@ class IngestionCounters:
 
     All operations are best-effort: any Redis error is logged and swallowed
     so that counter failures never affect the primary ingestion flow.
+
+    A single shared instance should be injected into both the API route and
+    the ingestion service so that both paths update the same Redis hash.
+    Owned Redis connections are closed via :meth:`close`.
     """
 
     def __init__(self, redis_client: Redis | None = None) -> None:
         self._settings = get_settings()
         self._owns_client = redis_client is None
         self._redis = redis_client or Redis.from_url(
-            self._settings.redis_url, socket_connect_timeout=2
+            self._settings.redis_url,
+            socket_connect_timeout=2,
+            socket_timeout=2,
         )
 
     def close(self) -> None:
@@ -60,7 +90,11 @@ class IngestionCounters:
             self._redis.close()
 
     def _safe_incr(self, counter: IngestionCounter, amount: int = 1) -> None:
-        """Atomically increment a counter, swallowing any Redis errors."""
+        """Atomically increment a counter, swallowing any Redis errors.
+
+        A bounded socket timeout ensures best-effort telemetry never holds
+        the webhook request or worker indefinitely.
+        """
         try:
             self._redis.hincrby(_COUNTER_KEY, counter.value, amount)
         except Exception as exc:  # pragma: no cover - best-effort only

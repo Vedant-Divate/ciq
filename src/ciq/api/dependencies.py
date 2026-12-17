@@ -19,6 +19,7 @@ from ciq.config import get_settings
 from ciq.integrations.github.client import GitHubClient
 from ciq.persistence.uow import unit_of_work
 from ciq.services.auth import AuthService
+from ciq.services.observability import get_ingestion_counters
 from ciq.services.webhook_ingestion import WebhookIngestionService
 from ciq.services.workspaces import ROLE_ADMIN, WorkspaceService
 from ciq.workers.queue import RedisWorkflowRunDispatcher
@@ -93,9 +94,16 @@ def get_workspace_service(
 
 
 def get_workflow_ingestion_service() -> WebhookIngestionService:
-    """Build the webhook ingestion service with the Redis/RQ dispatcher."""
+    """Build the webhook ingestion service with the Redis/RQ dispatcher.
 
-    return WebhookIngestionService(dispatcher=RedisWorkflowRunDispatcher())
+    A shared ingestion-counter instance is injected so that the API route
+    and the ingestion service update the same Redis hash.
+    """
+
+    return WebhookIngestionService(
+        dispatcher=RedisWorkflowRunDispatcher(),
+        counters=get_ingestion_counters(),
+    )
 
 
 def get_current_session(request: Request) -> SessionData:

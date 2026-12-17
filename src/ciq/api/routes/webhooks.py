@@ -33,7 +33,6 @@ from ciq.integrations.github.workflow_run import (
     WorkflowRunPayloadError,
     parse_workflow_run_completed,
 )
-from ciq.services.observability import get_ingestion_counters
 from ciq.services.webhook_ingestion import (
     WebhookIngestionService,
     WebhookIngestionUnavailable,
@@ -152,6 +151,10 @@ def _handle_workflow_run(
             503,
         ) from exc
 
+    # All validation (HMAC, JSON, delivery ID, payload fields) passed:
+    # this is a valid signed and structurally valid webhook.
+    counters.increment_valid()
+
     # Increment counters based on receipt outcome
     if receipt.outcome == "duplicate":
         counters.increment_duplicate()
@@ -169,12 +172,9 @@ def _handle_workflow_run(
             outbox_id=receipt.outbox_id,
         )
         if receipt.outcome == "accepted":
-            if dispatched:
-                status = "queued"
-                counters.increment_queued()
-            else:
-                status = "accepted"
-                counters.increment_retrying()
+            # _dispatch_claim increments queued after successful DB
+            # acknowledgement; do not double-count here.
+            status = "queued" if dispatched else "accepted"
     return _ack_response(
         status=status,
         event="workflow_run",
@@ -214,7 +214,7 @@ async def github_webhook(
             500,
         )
 
-    counters = get_ingestion_counters()
+    counters = ingestion_service.counters
     counters.increment_received()
 
     signature = request.headers.get("x-hub-signature-256")
@@ -225,8 +225,6 @@ async def github_webhook(
             "Webhook signature verification failed",
             401,
         )
-
-    counters.increment_valid()
 
     event = request.headers.get("x-github-event")
     delivery_id = request.headers.get("x-github-delivery")
@@ -240,6 +238,10 @@ async def github_webhook(
         counters.increment_rejected()
         raise ApiError("INVALID_PAYLOAD", "Webhook payload must be a JSON object", 400)
 
+    # HMAC verification and structural JSON parsing both passed. The
+    # valid counter is incremented inside _handle_workflow_run after
+    # delivery-ID and payload field validation also pass, so a malformed
+    # workflow_run payload never counts as valid.
     action = str(payload.get("action") or "") or None
     installation_id = _installation_id(payload)
 
