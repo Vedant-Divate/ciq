@@ -239,6 +239,37 @@ for job in queue.jobs:
 
 ### Start Worker and Verify Claim
 
+POSIX `SpawnWorker` is the verified process-isolated execution path for CIQ.
+On Windows, `uv run python -m ciq.workers.worker` selects `SimpleWorker`, which
+executes jobs in-process without process-enforced death-penalty timeouts and is
+**not** recommended for Phase 4 or longer-running jobs.
+
+#### Recommended on Windows (and Phase 4): Linux Worker Container
+
+Start the optional `worker` Compose profile alongside `postgres` and `redis`
+while keeping the API and frontend running locally on Windows:
+
+```bash
+# Build and start postgres, redis, and the Linux SpawnWorker container
+docker compose --profile worker up -d --build
+
+# Check worker status and logs
+docker compose --profile worker ps
+docker compose --profile worker logs -f worker
+
+# Stop and remove only the worker container (keeps postgres and redis running)
+docker compose --profile worker stop worker
+docker compose --profile worker rm -f worker
+```
+
+The `worker` container runs `uv run --no-sync python -m ciq.workers.worker` on
+Debian Linux (`SpawnWorker`), waits for `postgres` and `redis` health checks,
+and connects to the same database and Redis DB (`postgres:5432` and
+`redis:6379/0`) as the host API. It does not run migrations on startup; continue
+running `mingw32-make migrate` from the host as usual.
+
+#### Native Host Worker (POSIX, or Windows for lightweight local dev only)
+
 ```bash
 # Terminal 2: Start the worker (includes recovery loop)
 uv run python -m ciq.workers.worker
@@ -254,6 +285,21 @@ Expected worker logs:
 INFO outbox_scheduler_started queue=ciq-workflow-ingestion
 INFO outbox_recovery attempted=0 queued=0 failed=0 dead_letter=0
 INFO worker_claimed workflow_run_id=...
+```
+
+#### POSIX `SpawnWorker` Runtime Smoke Test
+
+To verify `SpawnWorker` execution on Linux from a Windows host using the
+Compose network:
+
+```powershell
+docker run --rm --network ciq_default -v "${PWD}:/app" -w /app `
+  -e UV_PROJECT_ENVIRONMENT=/tmp/ciq-venv -e UV_PYTHON=3.12 `
+  -e CIQ_TEST_ADMIN_DATABASE_URL=postgresql+psycopg://ciq:ciq-local-only@postgres:5432/ciq `
+  -e CIQ_TEST_DATABASE_URL=postgresql+psycopg://ciq:ciq-local-only@postgres:5432/ciq_test `
+  -e CIQ_TEST_REDIS_URL=redis://redis:6379/15 `
+  ghcr.io/astral-sh/uv:0.6-python3.12-bookworm-slim `
+  bash -lc 'uv sync --frozen --no-progress && uv run --no-sync pytest tests/integration/test_workflow_webhook_ingestion.py -k test_posix_spawn_worker_executes_in_child_process -v -s'
 ```
 
 ### Check Final State

@@ -483,7 +483,8 @@ Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove
 | **Observability counters** | **implemented/tested** | **seven counters, atomic HINCRBY, shared across processes, failure-safe** |
 | **Integration guide** | **implemented** | **`docs/guides/webhook-local-testing.md`** |
 | **Windows worker smoke test** | **verified** | **scheduler elected, recovery loop running, job claimed, graceful shutdown** |
-| **POSIX SpawnWorker smoke test** | **blocked** | **WSL2 available but dependencies not installed; `select_worker_class()` logic verified** |
+| **POSIX SpawnWorker smoke test** | **verified** | **Debian 12 / Python 3.12.10 / RQ 3.0.1 container on `ciq_default`: `test_posix_spawn_worker_executes_in_child_process` passed against PostgreSQL 16.16 & Redis 7.4.12** |
+| **Linux worker Compose profile** | **verified** | **`docker compose --profile worker` (`Dockerfile.worker`) starts `SpawnWorker` + scheduler/recovery, connects via `postgres`/`redis` DNS, shuts down cleanly on `SIGTERM`** |
 | Lifecycle regressions | implemented/tested | full suite |
 | Tenant/HMAC security regressions | implemented/tested | full suite |
 
@@ -491,10 +492,11 @@ Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove
 
 - The worker claims `fetching_metadata` but does not yet call GitHub. Phase 4
   must implement bounded metadata/log collection before any run may advance.
-- On Windows, `SimpleWorker` executes in-process: RQ job timeouts are not
-  process-enforced and a crashing job can terminate the worker process.
-  POSIX `SpawnWorker` preserves timeouts/isolation. Phase 4 must revisit
-  Windows execution before adding longer GitHub/log work.
+- On Windows, native `SimpleWorker` executes in-process: RQ job timeouts are
+  not process-enforced and a crashing job can terminate the worker process.
+  POSIX `SpawnWorker` is the verified process-isolated execution path; on
+  Windows hosts, use the `docker compose --profile worker` Linux container for
+  Phase 4 and longer-running jobs.
 - A canceled/stopped deterministic job is terminal for CIQ once reconciled;
   operators canceling a queued job should expect dead-letter state rather
   than silent requeue. Missing jobs are redispatched only while unclaimed.
@@ -506,9 +508,9 @@ Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove
   must run `uv run python -m ciq.workers.worker`; running only the API does
   not provide periodic recovery. A separate sweeper deployment and alerting
   on dispatch lag remain operational follow-ups.
-- **POSIX `SpawnWorker` runtime verification remains an outstanding blocker**
-  (WSL2 Ubuntu available but full test environment not configured). This must
-  be completed before Phase 4 adds longer-running GitHub/log work on POSIX.
+- RQ stays pinned at `3.0.1` (`redis==8.2.0`); RQ `3.1.0` does not add Windows
+  `SimpleWorker` timeout enforcement and introduces breaking internal worker
+  execution-signature changes without benefit to CIQ.
 - Observability counters reset when Redis is cleared or restarted. No
   persistent metrics storage or dashboard was added (Phase 8 follow-up).
 
