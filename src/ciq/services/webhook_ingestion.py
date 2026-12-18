@@ -82,21 +82,27 @@ class WebhookIngestionService:
     ) -> None:
         self._dispatcher = dispatcher
         self._settings = get_settings()
-        self._counters = counters or get_ingestion_counters()
+        self._owns_counters = counters is None
+        self._counters = counters if counters is not None else get_ingestion_counters()
+        self._closed = False
 
     @property
     def counters(self) -> IngestionCounters:
-        """Return the shared counter instance used by this service."""
+        """Return the counter instance used by this service."""
         return self._counters
 
     def close(self) -> None:
-        """Close the counter client this service owns, if any.
+        """Close the counter instance this service owns, if any.
 
-        Externally supplied counter clients are never closed here.
+        Externally supplied counter instances are never closed here.
         Safe to call multiple times.
         """
 
-        self._counters.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_counters:
+            self._counters.close()
 
     # -- receipt ---------------------------------------------------------
 

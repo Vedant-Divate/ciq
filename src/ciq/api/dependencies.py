@@ -7,6 +7,7 @@ any repository data is read. The frontend never decides what a user may see.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from uuid import UUID
@@ -19,7 +20,6 @@ from ciq.config import get_settings
 from ciq.integrations.github.client import GitHubClient
 from ciq.persistence.uow import unit_of_work
 from ciq.services.auth import AuthService
-from ciq.services.observability import get_ingestion_counters
 from ciq.services.webhook_ingestion import WebhookIngestionService
 from ciq.services.workspaces import ROLE_ADMIN, WorkspaceService
 from ciq.workers.queue import RedisWorkflowRunDispatcher
@@ -95,23 +95,27 @@ def get_workspace_service(
 
 def get_workflow_ingestion_service(
     request: Request,
-) -> WebhookIngestionService:
+) -> Iterator[WebhookIngestionService]:
     """Build the webhook ingestion service with the Redis/RQ dispatcher.
 
-    When the FastAPI application owns a shared counter client (installed on
-    ``app.state`` by the application lifespan), that instance is reused so the
-    API does not create an unmanaged Redis client on every request. Otherwise
-    (for example in worker or test contexts without an owning application), a
-    fresh counter client is created and owned by this service instance; the
-    caller is responsible for closing it.
+    When the FastAPI application owns a shared counter instance (installed on
+    ``app.state`` by the application lifespan), that exact instance is injected
+    so the API does not create an unmanaged Redis client on every request and
+    dependency teardown leaves the shared counter open for the app lifespan.
+    Otherwise (for example in test contexts without lifespan), the service
+    creates and owns its own counter instance, which is closed in ``finally``
+    when the request finishes.
     """
 
     app_counters = getattr(request.app.state, "ingestion_counters", None)
-    counters = app_counters or get_ingestion_counters()
-    return WebhookIngestionService(
+    service = WebhookIngestionService(
         dispatcher=RedisWorkflowRunDispatcher(),
-        counters=counters,
+        counters=app_counters,
     )
+    try:
+        yield service
+    finally:
+        service.close()
 
 
 def get_current_session(request: Request) -> SessionData:

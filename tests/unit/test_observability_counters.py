@@ -343,8 +343,32 @@ def test_service_close_leaves_injected_client_open() -> None:
     counters = IngestionCounters(redis_client=redis)
     service = WebhookIngestionService(counters=counters)
     service.close()
-    assert service.counters._closed is True
+    assert service._closed is True
+    assert counters._closed is False
     assert redis.closed is False
+
+    # Injected counter remains usable after service cleanup.
+    counters.increment_received()
+    assert counters.get(IngestionCounter.RECEIVED) == 1
+
+
+def test_service_close_is_idempotent(monkeypatch) -> None:
+    """WebhookIngestionService.close() is safe to call multiple times."""
+    close_calls = 0
+
+    class TrackingRedis(FakeRedis):
+        def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            super().close()
+
+    redis = TrackingRedis()
+    monkeypatch.setattr("ciq.services.observability.Redis.from_url", lambda *a, **k: redis)
+    service = WebhookIngestionService()
+    service.close()
+    service.close()
+    assert close_calls == 1
+    assert redis.closed is True
 
 
 def test_app_owned_counter_client_closed_on_shutdown() -> None:
