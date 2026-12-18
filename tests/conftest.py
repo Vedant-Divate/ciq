@@ -8,6 +8,8 @@ transaction is rolled back after each test.
 
 from __future__ import annotations
 
+import os
+
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -19,8 +21,14 @@ import ciq.persistence.uow as uow_module
 from ciq.integrations.github.client import GitHubClient
 from ciq.persistence.models import Base
 
-ADMIN_DATABASE_URL = "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq"
-TEST_DATABASE_URL = "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test"
+ADMIN_DATABASE_URL = os.environ.get(
+    "CIQ_TEST_ADMIN_DATABASE_URL",
+    "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
+)
+TEST_DATABASE_URL = os.environ.get(
+    "CIQ_TEST_DATABASE_URL",
+    "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test",
+)
 
 GITHUB_APP_ID = 6009287
 GITHUB_CLIENT_ID = "test-client-id"

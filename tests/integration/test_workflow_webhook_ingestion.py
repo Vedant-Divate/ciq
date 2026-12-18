@@ -11,6 +11,8 @@ import copy
 import hashlib
 import hmac
 import json
+import os
+import platform
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -656,6 +658,157 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     run = _only(session, WorkflowRun)
     assert run is not None and run.ingestion_status == "fetching_metadata"
     session.close()
+
+
+@pytest.mark.skipif(
+    platform.system().lower().startswith("win"),
+    reason="POSIX SpawnWorker runtime test requires a POSIX host",
+)
+def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypatch) -> None:
+    """Real POSIX SpawnWorker executes a queued job in a spawned child process."""
+    import rq
+    from redis import Redis
+    from rq import Queue, SpawnWorker
+    from rq.job import Job
+    from sqlalchemy.orm import Session
+
+    from ciq.workers.worker import build_worker
+
+    assert os.name == "posix"
+    assert not platform.system().lower().startswith("win")
+    assert rq.__version__ == "3.0.1"
+
+    redis_url = os.environ.get("CIQ_TEST_REDIS_URL", "redis://127.0.0.1:6379/15")
+    db_url = ciq_test_engine.url.render_as_string(hide_password=False)
+    monkeypatch.setenv("CIQ_DATABASE_URL", db_url)
+    monkeypatch.setenv("CIQ_REDIS_URL", redis_url)
+    get_settings.cache_clear()
+
+    workspace_id = None
+    repository_id = None
+    delivery_pk = None
+    run_id = None
+    outbox_id = None
+
+    with Session(ciq_test_engine, expire_on_commit=False) as session:
+        workspace_id, repository_id = _seed_workspace(
+            session,
+            installation_id=999001122,
+            repo_id=999001,
+        )
+        with UnitOfWork(session, close_on_exit=False) as uow:
+            delivery = uow.webhook_deliveries.create(
+                workspace_id=workspace_id,
+                delivery_id="posix-spawn-worker-smoke-delivery",
+                repository_id=repository_id,
+                event_name="workflow_run",
+                action="completed",
+                payload_sha256="0" * 64,
+                status="queued",
+            )
+            run = uow.workflow_runs.create(
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                github_run_id=999888777,
+                run_attempt=1,
+                workflow_id=424242,
+                workflow_name="CI",
+                event="push",
+                branch="main",
+                head_sha=HEAD_SHA,
+                base_sha=None,
+                status="completed",
+                conclusion="failure",
+                created_at_github=datetime.now(UTC),
+                updated_at_github=datetime.now(UTC),
+                html_url="https://github.com/octocat/repo/actions/runs/999888777",
+                ingestion_status="queued",
+            )
+            outbox, _ = uow.ingestion_outbox.create_if_absent(
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                workflow_run_id=run.id,
+                webhook_delivery_id=delivery.id,
+            )
+            uow.ingestion_outbox.mark_queued(
+                outbox,
+                job_id=f"workflow-run-{run.id}",
+                attempts=1,
+            )
+            uow.commit()
+            delivery_pk = delivery.id
+            run_id = run.id
+            outbox_id = outbox.id
+
+    redis_client = Redis.from_url(redis_url)
+    redis_client.flushdb()
+    try:
+        queue = Queue("ciq-workflow-ingestion", connection=redis_client)
+        enqueued_job = queue.enqueue(
+            "ciq.workers.tasks.process_workflow_run",
+            args=(str(workspace_id), str(run_id)),
+            job_id=f"workflow-run-{run_id}",
+        )
+        worker = build_worker(connection=redis_client)
+        assert type(worker) is SpawnWorker
+        assert isinstance(worker, SpawnWorker)
+
+        worker.work(burst=True)
+
+        finished_job = Job.fetch(enqueued_job.id, connection=redis_client)
+        assert finished_job.get_status() == "finished", (
+            f"status={finished_job.get_status()} exc={finished_job.exc_info}"
+        )
+        assert finished_job.return_value() == "fetching_metadata"
+        assert finished_job.started_at is not None
+        assert finished_job.ended_at is not None
+        assert finished_job.worker_name == worker.name
+        worker.refresh()
+        assert worker.successful_job_count == 1
+        assert worker.failed_job_count == 0
+        assert enqueued_job.id in queue.finished_job_registry.get_job_ids()
+        assert len(queue.jobs) == 0
+        assert len(queue.failed_job_registry) == 0
+
+        with Session(ciq_test_engine) as session:
+            refreshed_run = session.get(WorkflowRun, run_id)
+            refreshed_delivery = session.get(WebhookDelivery, delivery_pk)
+            refreshed_outbox = session.get(IngestionOutbox, outbox_id)
+            assert refreshed_run is not None
+            assert refreshed_run.ingestion_status == "fetching_metadata"
+            assert refreshed_delivery is not None
+            assert refreshed_delivery.status == "processing"
+            assert refreshed_outbox is not None
+            assert refreshed_outbox.status == "processing"
+            assert refreshed_outbox.processing_attempts == 1
+    finally:
+        redis_client.flushdb()
+        redis_client.close()
+        with Session(ciq_test_engine) as cleanup_session:
+            from ciq.persistence.models import Repository, Workspace
+
+            if outbox_id is not None:
+                obj = cleanup_session.get(IngestionOutbox, outbox_id)
+                if obj is not None:
+                    cleanup_session.delete(obj)
+            if run_id is not None:
+                obj = cleanup_session.get(WorkflowRun, run_id)
+                if obj is not None:
+                    cleanup_session.delete(obj)
+            if delivery_pk is not None:
+                obj = cleanup_session.get(WebhookDelivery, delivery_pk)
+                if obj is not None:
+                    cleanup_session.delete(obj)
+            if repository_id is not None:
+                obj = cleanup_session.get(Repository, repository_id)
+                if obj is not None:
+                    cleanup_session.delete(obj)
+            if workspace_id is not None:
+                obj = cleanup_session.get(Workspace, workspace_id)
+                if obj is not None:
+                    cleanup_session.delete(obj)
+            cleanup_session.commit()
+        get_settings.cache_clear()
 
 
 def test_worker_class_selection_is_platform_safe() -> None:
