@@ -71,8 +71,11 @@ def ingestion_setup(ciq_session_factory, monkeypatch):
     service = WebhookIngestionService(dispatcher=dispatcher)
     app = create_app()
     app.dependency_overrides[get_workflow_ingestion_service] = lambda: service
-    with TestClient(app, follow_redirects=False, raise_server_exceptions=False) as client:
-        yield client, service, dispatcher
+    try:
+        with TestClient(app, follow_redirects=False, raise_server_exceptions=False) as client:
+            yield client, service, dispatcher
+    finally:
+        service.close()
 
 
 def _seed_workspace(
@@ -2961,3 +2964,61 @@ def test_valid_request_hmac_against_original_bytes(ciq_session_factory, ingestio
     assert response.status_code == 202
     assert response.json()["status"] == "queued"
     assert len(dispatcher.calls) == 1
+
+
+def test_endpoint_exact_limit_valid_webhook_accepted(ciq_session_factory, ingestion_setup) -> None:
+    """Valid workflow_run.completed payload padded to exact max_webhook_bytes is accepted."""
+    client, service, dispatcher = ingestion_setup
+    session = ciq_session_factory()
+    workspace_id, repository_id = _seed_workspace(session)
+    session.close()
+
+    counters_before = service.counters.get_all()
+    dispatch_calls_before = len(dispatcher.calls)
+
+    settings = get_settings()
+    base_body = json.dumps(_payload()).encode()
+    padding_len = settings.max_webhook_bytes - len(base_body)
+    assert padding_len > 0
+    exact_body = base_body + (b" " * padding_len)
+    assert len(exact_body) == settings.max_webhook_bytes
+
+    # Sign the exact padded raw bytes. If the endpoint normalized or
+    # reserialized the JSON before HMAC verification, this signature would fail.
+    signature = hmac.new(WEBHOOK_SECRET.encode(), exact_body, hashlib.sha256).hexdigest()
+    response = client.post(
+        "/api/webhooks/github",
+        content=exact_body,
+        headers={
+            "content-type": "application/json",
+            "x-github-event": "workflow_run",
+            "x-github-delivery": "delivery-exact-limit",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+    )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["status"] == "queued"
+    assert body["workflow_run_id"]
+    assert len(dispatcher.calls) == dispatch_calls_before + 1
+    assert dispatcher.calls[-1] == (workspace_id, UUID(body["workflow_run_id"]))
+
+    counters_after = service.counters.get_all()
+    assert counters_after.get("received", 0) == counters_before.get("received", 0) + 1
+    assert counters_after.get("valid", 0) == counters_before.get("valid", 0) + 1
+    assert counters_after.get("queued", 0) == counters_before.get("queued", 0) + 1
+    assert counters_after.get("rejected", 0) == counters_before.get("rejected", 0)
+
+    session = ciq_session_factory()
+    delivery = _only(session, WebhookDelivery)
+    run = _only(session, WorkflowRun)
+    outbox = _only(session, IngestionOutbox)
+    assert delivery is not None and delivery.status == "queued"
+    assert delivery.repository_id == repository_id
+    assert delivery.payload_sha256 == hashlib.sha256(exact_body).hexdigest()
+    assert delivery.payload_sha256 != hashlib.sha256(base_body).hexdigest()
+    assert run is not None and run.workspace_id == workspace_id
+    assert run.repository_id == repository_id
+    assert outbox is not None and outbox.status == "queued"
+    session.close()
