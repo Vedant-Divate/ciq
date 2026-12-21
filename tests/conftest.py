@@ -35,9 +35,28 @@ GITHUB_CLIENT_ID = "test-client-id"
 GITHUB_CLIENT_SECRET = "test-client-secret"
 
 
+def _assert_test_database_url(url: str) -> None:
+    """Refuse to run destructive schema operations against a non-test database.
+
+    The test database URL must explicitly name a test database (ciq_test or a
+    database whose name contains "test"). This prevents accidentally dropping
+    tables in a production or development database if CIQ_TEST_DATABASE_URL is
+    misconfigured.
+    """
+
+    lower = url.lower()
+    if "ciq_test" not in lower and "test" not in lower:
+        raise ValueError(
+            f"CIQ_TEST_DATABASE_URL ({url!r}) does not reference a test "
+            "database. Set it to a ciq_test or similarly named test database "
+            "before running integration tests."
+        )
+
+
 def _ensure_test_database() -> None:
     """Create the ciq_test database if it does not exist yet."""
 
+    _assert_test_database_url(TEST_DATABASE_URL)
     admin_engine = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT")
     with admin_engine.connect() as conn:
         result = conn.execute(text("SELECT 1 FROM pg_database WHERE datname='ciq_test'"))

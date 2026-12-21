@@ -660,6 +660,29 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     session.close()
 
 
+def _assert_test_redis_url(url: str) -> None:
+    """Refuse to run destructive Redis operations against a non-test database.
+
+    The test Redis URL must explicitly reference a non-zero database number
+    (e.g. /15) so that FLUSHDB cannot wipe a production Redis instance
+    (typically database 0).
+    """
+
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    # Extract the database number from the path (e.g. "/15" -> "15").
+    db_str = path.lstrip("/")
+    if not db_str or db_str == "0":
+        raise ValueError(
+            f"CIQ_TEST_REDIS_URL ({url!r}) targets Redis database 0, which is "
+            "typically the production database. Set it to a non-zero test "
+            "database (e.g. redis://localhost:6379/15) before running the "
+            "POSIX SpawnWorker integration test."
+        )
+
+
 @pytest.mark.skipif(
     platform.system().lower().startswith("win"),
     reason="POSIX SpawnWorker runtime test requires a POSIX host",
@@ -679,6 +702,7 @@ def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypat
     assert rq.__version__ == "3.0.1"
 
     redis_url = os.environ.get("CIQ_TEST_REDIS_URL", "redis://127.0.0.1:6379/15")
+    _assert_test_redis_url(redis_url)
     db_url = ciq_test_engine.url.render_as_string(hide_password=False)
     monkeypatch.setenv("CIQ_DATABASE_URL", db_url)
     monkeypatch.setenv("CIQ_REDIS_URL", redis_url)
@@ -782,33 +806,51 @@ def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypat
             assert refreshed_outbox.status == "processing"
             assert refreshed_outbox.processing_attempts == 1
     finally:
-        redis_client.flushdb()
-        redis_client.close()
-        with Session(ciq_test_engine) as cleanup_session:
-            from ciq.persistence.models import Repository, Workspace
+        # Clean up Redis and PostgreSQL independently so a failure in one
+        # cannot prevent cleanup of the other.
+        redis_cleanup_error = None
+        try:
+            redis_client.flushdb()
+        except Exception as exc:
+            redis_cleanup_error = exc
+        finally:
+            redis_client.close()
 
-            if outbox_id is not None:
-                obj = cleanup_session.get(IngestionOutbox, outbox_id)
-                if obj is not None:
-                    cleanup_session.delete(obj)
-            if run_id is not None:
-                obj = cleanup_session.get(WorkflowRun, run_id)
-                if obj is not None:
-                    cleanup_session.delete(obj)
-            if delivery_pk is not None:
-                obj = cleanup_session.get(WebhookDelivery, delivery_pk)
-                if obj is not None:
-                    cleanup_session.delete(obj)
-            if repository_id is not None:
-                obj = cleanup_session.get(Repository, repository_id)
-                if obj is not None:
-                    cleanup_session.delete(obj)
-            if workspace_id is not None:
-                obj = cleanup_session.get(Workspace, workspace_id)
-                if obj is not None:
-                    cleanup_session.delete(obj)
-            cleanup_session.commit()
-        get_settings.cache_clear()
+        pg_cleanup_error = None
+        try:
+            with Session(ciq_test_engine) as cleanup_session:
+                from ciq.persistence.models import Repository, Workspace
+
+                if outbox_id is not None:
+                    obj = cleanup_session.get(IngestionOutbox, outbox_id)
+                    if obj is not None:
+                        cleanup_session.delete(obj)
+                if run_id is not None:
+                    obj = cleanup_session.get(WorkflowRun, run_id)
+                    if obj is not None:
+                        cleanup_session.delete(obj)
+                if delivery_pk is not None:
+                    obj = cleanup_session.get(WebhookDelivery, delivery_pk)
+                    if obj is not None:
+                        cleanup_session.delete(obj)
+                if repository_id is not None:
+                    obj = cleanup_session.get(Repository, repository_id)
+                    if obj is not None:
+                        cleanup_session.delete(obj)
+                if workspace_id is not None:
+                    obj = cleanup_session.get(Workspace, workspace_id)
+                    if obj is not None:
+                        cleanup_session.delete(obj)
+                cleanup_session.commit()
+        except Exception as exc:
+            pg_cleanup_error = exc
+        finally:
+            get_settings.cache_clear()
+
+        if redis_cleanup_error is not None:
+            raise redis_cleanup_error
+        if pg_cleanup_error is not None:
+            raise pg_cleanup_error
 
 
 def test_worker_class_selection_is_platform_safe() -> None:
