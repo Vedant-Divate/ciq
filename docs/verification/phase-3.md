@@ -324,12 +324,13 @@ usage: simulate_workflow_webhook.py [-h] [--base-url BASE_URL]
   - Observed multiple recovery intervals
   - Stopped worker gracefully (Ctrl+C)
   - No stale scheduler lock or orphan process remained
-- **POSIX runtime smoke test**: WSL2 Ubuntu is available but the full test
-  environment (uv, redis, rq, psycopg2) is not installed in the WSL instance.
-  The `select_worker_class()` logic correctly returns `SpawnWorker` on Linux,
-  but a complete `SpawnWorker` execution test with real PostgreSQL/Redis/RQ
-  could not be performed. This is recorded as an **outstanding verification
-  blocker** for POSIX runtime behavior.
+- **POSIX runtime smoke test**: Verified on Debian 12 / Python 3.12.10 /
+  RQ 3.0.1 container on the `ciq_default` Compose network. The
+  `test_posix_spawn_worker_executes_in_child_process` integration test ran
+  against PostgreSQL 16.16 and Redis 7.4.12: `SpawnWorker` executed a queued
+  job in a spawned child process, the job reached `finished` status with
+  return value `fetching_metadata`, and linked run/delivery/outbox rows
+  transitioned coherently (`processing`/`fetching_metadata`/`processing`).
 - MVP worker/recovery command:
   `uv run python -m ciq.workers.worker` (starts RQ execution plus the
   PostgreSQL outbox recovery thread).
