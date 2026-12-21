@@ -1,0 +1,38 @@
+# Git
+.git/
+.gitignore
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.secrets/
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+.coverage
+coverage.xml
+htmlcov/
+
+# Test and coverage output
+.tox/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.next/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/

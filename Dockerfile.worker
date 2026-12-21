@@ -7,11 +7,24 @@ WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON=python3.12 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    UV_CACHE_DIR=/app/.uv-cache
+
+# Create an unprivileged application user and group.
+# The worker process runs as this user; /app and the uv cache are readable
+# and executable by it so uv can compile bytecode and manage the venv.
+RUN groupadd -r ciq && useradd -r -g ciq -d /app -s /bin/sh ciq
 
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-RUN uv sync --frozen --no-dev
+# Install locked dependencies into the project venv. The cache dir and
+# installed packages are owned by ciq so the worker can read them at runtime.
+RUN --mount=type=cache,target=/app/.uv-cache \
+    uv sync --frozen --no-dev && \
+    chown -R ciq:ciq /app
+
+# Run the worker as the unprivileged application user.
+USER ciq
 
 CMD ["uv", "run", "--no-sync", "python", "-m", "ciq.workers.worker"]
