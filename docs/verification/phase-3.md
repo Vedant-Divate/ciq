@@ -1,7 +1,7 @@
 # Phase 3 verification — Signed webhook ingestion and asynchronous queue (complete Phase 3)
 
-Date: 2026-12-17
-Status: **READY FOR INDEPENDENT REVIEW — pending technical-lead approval.**
+Date: 2026-12-23
+Status: **READINESS CORRECTIONS IMPLEMENTED; REQUIRED LINUX VERIFICATION BLOCKED.**
 This gate covers the complete Phase 3 exit criteria: verified
 `workflow_run.completed` webhook → tenant/repository validation → idempotent
 durable receipt → workflow-run record → transactional outbox → Redis/RQ
@@ -534,4 +534,59 @@ Integration tests (`tests/integration/test_workflow_webhook_ingestion.py`) prove
 - `docs(guides): add webhook-local-testing.md integration guide`
 - This documentation commit
 
+Phase 4 has not been started.
+
+## Final readiness corrections — verification pending
+
+The correction changes below were made after the command results documented
+above. Those earlier results do not verify this correction set.
+
+- PostgreSQL test URLs now use SQLAlchemy URL parsing and the explicit
+  `ciq_test` / `ciq_test_<lowercase_suffix>` database-name convention.
+  Database creation uses that validated name; schema teardown revalidates
+  immediately before `drop_all`.
+- Integration Redis clients now use the shared validated test URL/client
+  factory. The factory requires a non-zero numeric database and an approved
+  local/test host; remote hosts require `CIQ_ALLOW_REMOTE_TEST_REDIS=1`.
+- The POSIX SpawnWorker cleanup scope now includes initial Redis setup, tries
+  Redis close independently of Redis flush, always attempts PostgreSQL
+  cleanup, aggregates cleanup failures, and clears settings caches.
+- The worker Dockerfile and Compose worker command/profile were left unchanged.
+  Docker build-context exclusions were extended for private-key formats and
+  generated/cache artifacts. No image build or container runtime verification
+  is claimed.
+
+### Environment and static checks
+
+```text
+$ git diff --check
+warning: in the working copy of '.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/integration/test_persistence.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'tests/integration/test_tenant_integrity.py', LF will be replaced by CRLF the next time Git touches it
+exit 0
+
+$ wsl --list --verbose
+NAME                 STATE      VERSION
+* Ubuntu             Stopped    2
+  docker-desktop     Stopped    2
+
+$ docker version --format '{{.Server.Version}}'
+failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine;
+check if the path is correct and if the daemon is running: open
+//./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.
+exit 1
+```
+
+The required PostgreSQL/Redis integration tests, POSIX SpawnWorker test, full
+pytest suite, Ruff checks, mypy checks, Docker image build, and worker Compose
+runtime checks were not run. The available WSL distribution is stopped and is
+Ubuntu rather than Debian; the Docker daemon is unavailable. Compose
+configuration validation is not being substituted for runtime verification.
+Static source review found no direct Redis URL construction in integration
+tests: all 57 `flushdb()` call sites use clients created by the shared guarded
+factory. The three remaining `Redis.from_url` references in unit tests are
+mock replacements, not live connections.
+
+No commit was created or pushed because the required verification gate is
+blocked. The correction worktree remains on `phase-3/workflow-ingestion`;
 Phase 4 has not been started.

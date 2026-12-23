@@ -1,7 +1,7 @@
 """Phase 3 workflow-run webhook ingestion integration tests.
 
-GitHub HTTP is signed locally and the queue dispatcher is faked except for
-one explicit real-Redis test. PostgreSQL is real and savepoint-isolated.
+GitHub HTTP is signed locally; PostgreSQL and Redis-backed cases use
+isolated test resources.
 """
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.engine import URL, make_url
 
 from ciq.api.app import create_app
 from ciq.api.dependencies import get_workflow_ingestion_service
@@ -40,6 +41,12 @@ from ciq.services.webhook_ingestion import (
 )
 from ciq.workers import tasks as worker_tasks
 from ciq.workers.queue import RedisWorkflowRunDispatcher
+from conftest import (
+    ADMIN_DATABASE_URL,
+    _assert_test_database_url,
+    create_test_redis_client,
+    get_test_redis_url,
+)
 
 WEBHOOK_SECRET = "phase3-test-webhook-secret"
 INSTALLATION_ID = 187882769
@@ -47,6 +54,40 @@ REPO_ID = 555001
 RUN_ID = 987654321
 OTHER_REPO_ID = 555002
 HEAD_SHA = "a" * 40
+
+
+def _create_isolated_test_database(database_name: str) -> URL:
+    database_url = make_url(ADMIN_DATABASE_URL).set(database=database_name)
+    validated_name = _assert_test_database_url(database_url)
+    admin_engine = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT")
+    try:
+        quoted_name = admin_engine.dialect.identifier_preparer.quote(validated_name)
+        with admin_engine.connect() as conn:
+            _assert_test_database_url(database_url)
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {quoted_name}")
+            _assert_test_database_url(database_url)
+            conn.exec_driver_sql(f"CREATE DATABASE {quoted_name}")
+    finally:
+        admin_engine.dispose()
+    return database_url
+
+
+def _drop_isolated_test_database(database_url: URL) -> None:
+    database_name = _assert_test_database_url(database_url)
+    admin_engine = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT")
+    try:
+        quoted_name = admin_engine.dialect.identifier_preparer.quote(database_name)
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
+                ),
+                {"name": database_name},
+            )
+            _assert_test_database_url(database_url)
+            conn.exec_driver_sql(f"DROP DATABASE IF EXISTS {quoted_name}")
+    finally:
+        admin_engine.dispose()
 
 
 class FakeDispatcher:
@@ -435,24 +476,15 @@ def test_new_run_attempt_is_distinct(ciq_session_factory, ingestion_setup) -> No
 def test_concurrent_duplicate_receipts_create_one_run(monkeypatch) -> None:
     """Real concurrent transactions on a disposable database create one run."""
 
-    from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
     import ciq.persistence.uow as uow_module
     from ciq.integrations.github.workflow_run import parse_workflow_run_completed
     from ciq.persistence.models import Base
 
-    db_name = "ciq_phase3_concurrent"
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    admin_engine.dispose()
-
-    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    db_name = "ciq_test_phase3_concurrent"
+    database_url = _create_isolated_test_database(db_name)
+    engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     maker = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
@@ -488,19 +520,7 @@ def test_concurrent_duplicate_receipts_create_one_run(monkeypatch) -> None:
         check_session.close()
     finally:
         engine.dispose()
-        admin_engine = create_engine(
-            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-            isolation_level="AUTOCOMMIT",
-        )
-        with admin_engine.connect() as conn:
-            conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
-                ),
-                {"name": db_name},
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        admin_engine.dispose()
+        _drop_isolated_test_database(database_url)
 
 
 def test_enqueue_failure_leaves_pending_outbox_then_recovers(
@@ -625,7 +645,6 @@ def test_worker_dead_letter_callback_marks_terminal_state(
 
 
 def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) -> None:
-    from redis import Redis
     from rq import Queue
 
     from ciq.workers.worker import build_worker
@@ -639,7 +658,7 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     assert response.status_code == 202
     run_id = UUID(response.json()["workflow_run_id"])
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -660,113 +679,89 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     session.close()
 
 
-def _assert_test_redis_url(url: str) -> None:
-    """Refuse to run destructive Redis operations against a non-test database.
-
-    The test Redis URL must explicitly reference a non-zero database number
-    (e.g. /15) so that FLUSHDB cannot wipe a production Redis instance
-    (typically database 0).
-    """
-
-    from urllib.parse import urlparse
-
-    parsed = urlparse(url)
-    path = parsed.path or ""
-    # Extract the database number from the path (e.g. "/15" -> "15").
-    db_str = path.lstrip("/")
-    if not db_str or db_str == "0":
-        raise ValueError(
-            f"CIQ_TEST_REDIS_URL ({url!r}) targets Redis database 0, which is "
-            "typically the production database. Set it to a non-zero test "
-            "database (e.g. redis://localhost:6379/15) before running the "
-            "POSIX SpawnWorker integration test."
-        )
-
-
 @pytest.mark.skipif(
     platform.system().lower().startswith("win"),
     reason="POSIX SpawnWorker runtime test requires a POSIX host",
 )
 def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypatch) -> None:
     """Real POSIX SpawnWorker executes a queued job in a spawned child process."""
+    get_settings.cache_clear()
     import rq
-    from redis import Redis
     from rq import Queue, SpawnWorker
     from rq.job import Job
     from sqlalchemy.orm import Session
 
     from ciq.workers.worker import build_worker
 
-    assert os.name == "posix"
-    assert not platform.system().lower().startswith("win")
-    assert rq.__version__ == "3.0.1"
-
-    redis_url = os.environ.get("CIQ_TEST_REDIS_URL", "redis://127.0.0.1:6379/15")
-    _assert_test_redis_url(redis_url)
-    db_url = ciq_test_engine.url.render_as_string(hide_password=False)
-    monkeypatch.setenv("CIQ_DATABASE_URL", db_url)
-    monkeypatch.setenv("CIQ_REDIS_URL", redis_url)
-    get_settings.cache_clear()
-
     workspace_id = None
     repository_id = None
     delivery_pk = None
     run_id = None
     outbox_id = None
-
-    with Session(ciq_test_engine, expire_on_commit=False) as session:
-        workspace_id, repository_id = _seed_workspace(
-            session,
-            installation_id=999001122,
-            repo_id=999001,
-        )
-        with UnitOfWork(session, close_on_exit=False) as uow:
-            delivery = uow.webhook_deliveries.create(
-                workspace_id=workspace_id,
-                delivery_id="posix-spawn-worker-smoke-delivery",
-                repository_id=repository_id,
-                event_name="workflow_run",
-                action="completed",
-                payload_sha256="0" * 64,
-                status="queued",
-            )
-            run = uow.workflow_runs.create(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                github_run_id=999888777,
-                run_attempt=1,
-                workflow_id=424242,
-                workflow_name="CI",
-                event="push",
-                branch="main",
-                head_sha=HEAD_SHA,
-                base_sha=None,
-                status="completed",
-                conclusion="failure",
-                created_at_github=datetime.now(UTC),
-                updated_at_github=datetime.now(UTC),
-                html_url="https://github.com/octocat/repo/actions/runs/999888777",
-                ingestion_status="queued",
-            )
-            outbox, _ = uow.ingestion_outbox.create_if_absent(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                workflow_run_id=run.id,
-                webhook_delivery_id=delivery.id,
-            )
-            uow.ingestion_outbox.mark_queued(
-                outbox,
-                job_id=f"workflow-run-{run.id}",
-                attempts=1,
-            )
-            uow.commit()
-            delivery_pk = delivery.id
-            run_id = run.id
-            outbox_id = outbox.id
-
-    redis_client = Redis.from_url(redis_url)
-    redis_client.flushdb()
+    redis_client = None
     try:
+        assert os.name == "posix"
+        assert not platform.system().lower().startswith("win")
+        assert rq.__version__ == "3.0.1"
+
+        redis_url = get_test_redis_url()
+        db_url = ciq_test_engine.url.render_as_string(hide_password=False)
+        monkeypatch.setenv("CIQ_DATABASE_URL", db_url)
+        monkeypatch.setenv("CIQ_REDIS_URL", redis_url)
+        get_settings.cache_clear()
+
+        with Session(ciq_test_engine, expire_on_commit=False) as session:
+            workspace_id, repository_id = _seed_workspace(
+                session,
+                installation_id=999001122,
+                repo_id=999001,
+            )
+            with UnitOfWork(session, close_on_exit=False) as uow:
+                delivery = uow.webhook_deliveries.create(
+                    workspace_id=workspace_id,
+                    delivery_id="posix-spawn-worker-smoke-delivery",
+                    repository_id=repository_id,
+                    event_name="workflow_run",
+                    action="completed",
+                    payload_sha256="0" * 64,
+                    status="queued",
+                )
+                run = uow.workflow_runs.create(
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    github_run_id=999888777,
+                    run_attempt=1,
+                    workflow_id=424242,
+                    workflow_name="CI",
+                    event="push",
+                    branch="main",
+                    head_sha=HEAD_SHA,
+                    base_sha=None,
+                    status="completed",
+                    conclusion="failure",
+                    created_at_github=datetime.now(UTC),
+                    updated_at_github=datetime.now(UTC),
+                    html_url="https://github.com/octocat/repo/actions/runs/999888777",
+                    ingestion_status="queued",
+                )
+                outbox, _ = uow.ingestion_outbox.create_if_absent(
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    workflow_run_id=run.id,
+                    webhook_delivery_id=delivery.id,
+                )
+                uow.ingestion_outbox.mark_queued(
+                    outbox,
+                    job_id=f"workflow-run-{run.id}",
+                    attempts=1,
+                )
+                uow.commit()
+                delivery_pk = delivery.id
+                run_id = run.id
+                outbox_id = outbox.id
+
+        redis_client = create_test_redis_client(redis_url)
+        redis_client.flushdb()
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
         enqueued_job = queue.enqueue(
             "ciq.workers.tasks.process_workflow_run",
@@ -806,17 +801,17 @@ def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypat
             assert refreshed_outbox.status == "processing"
             assert refreshed_outbox.processing_attempts == 1
     finally:
-        # Clean up Redis and PostgreSQL independently so a failure in one
-        # cannot prevent cleanup of the other.
-        redis_cleanup_error = None
-        try:
-            redis_client.flushdb()
-        except Exception as exc:
-            redis_cleanup_error = exc
-        finally:
-            redis_client.close()
+        cleanup_errors: list[Exception] = []
+        if redis_client is not None:
+            try:
+                redis_client.flushdb()
+            except Exception as exc:
+                cleanup_errors.append(exc)
+            try:
+                redis_client.close()
+            except Exception as exc:
+                cleanup_errors.append(exc)
 
-        pg_cleanup_error = None
         try:
             with Session(ciq_test_engine) as cleanup_session:
                 from ciq.persistence.models import Repository, Workspace
@@ -843,14 +838,17 @@ def test_posix_spawn_worker_executes_in_child_process(ciq_test_engine, monkeypat
                         cleanup_session.delete(obj)
                 cleanup_session.commit()
         except Exception as exc:
-            pg_cleanup_error = exc
+            cleanup_errors.append(exc)
         finally:
-            get_settings.cache_clear()
+            try:
+                get_settings.cache_clear()
+            except Exception as exc:
+                cleanup_errors.append(exc)
 
-        if redis_cleanup_error is not None:
-            raise redis_cleanup_error
-        if pg_cleanup_error is not None:
-            raise pg_cleanup_error
+        if len(cleanup_errors) == 1:
+            raise cleanup_errors[0]
+        if cleanup_errors:
+            raise ExceptionGroup("POSIX SpawnWorker test cleanup failed", cleanup_errors)
 
 
 def test_worker_class_selection_is_platform_safe() -> None:
@@ -864,13 +862,12 @@ def test_worker_class_selection_is_platform_safe() -> None:
 
 
 def test_build_worker_uses_simple_worker_on_windows(monkeypatch) -> None:
-    from redis import Redis
     from rq import SimpleWorker
 
     import ciq.workers.worker as worker_module
 
     monkeypatch.setattr(worker_module.platform, "system", lambda: "Windows")
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     try:
         worker = worker_module.build_worker(connection=redis_client)
         assert isinstance(worker, SimpleWorker)
@@ -879,9 +876,8 @@ def test_build_worker_uses_simple_worker_on_windows(monkeypatch) -> None:
 
 
 def test_real_redis_dispatcher_enqueues_opaque_job() -> None:
-    from redis import Redis
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.delete("rq:queue:ciq-workflow-ingestion")
     dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
     workspace_id = UUID(int=1)
@@ -1047,7 +1043,6 @@ def test_expired_dispatch_lease_is_reclaimed_but_active_lease_is_not(
 def test_crash_after_redis_enqueue_reconciles_existing_job(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
 
     _client, _, _ = ingestion_setup
@@ -1074,7 +1069,7 @@ def test_crash_after_redis_enqueue_reconciles_existing_job(
     )
     session.close()
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         real_dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
@@ -1099,7 +1094,6 @@ def test_crash_after_redis_enqueue_reconciles_existing_job(
 def test_conflicting_deterministic_job_is_not_reconciled_as_valid(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
 
     client, _, _ = ingestion_setup
@@ -1109,7 +1103,7 @@ def test_conflicting_deterministic_job_is_not_reconciled_as_valid(
     response = _post(client, _payload())
     run_id = UUID(response.json()["workflow_run_id"])
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -1229,31 +1223,21 @@ def test_two_concurrent_dispatchers_do_not_double_enqueue(monkeypatch) -> None:
 
     import time
 
-    from redis import Redis
     from rq import Queue
-    from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
     import ciq.persistence.uow as uow_module
     from ciq.integrations.github.workflow_run import parse_workflow_run_completed
     from ciq.persistence.models import Base
 
-    db_name = "ciq_phase3_dispatch_race"
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    admin_engine.dispose()
-
-    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    db_name = "ciq_test_phase3_dispatch_race"
+    database_url = _create_isolated_test_database(db_name)
+    engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     maker = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         seed_session = maker()
@@ -1303,19 +1287,7 @@ def test_two_concurrent_dispatchers_do_not_double_enqueue(monkeypatch) -> None:
         redis_client.flushdb()
         redis_client.close()
         engine.dispose()
-        admin_engine = create_engine(
-            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-            isolation_level="AUTOCOMMIT",
-        )
-        with admin_engine.connect() as conn:
-            conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
-                ),
-                {"name": db_name},
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        admin_engine.dispose()
+        _drop_isolated_test_database(database_url)
 
 
 def _real_service(redis_client) -> WebhookIngestionService:
@@ -1335,11 +1307,10 @@ def _accepted_queued(ciq_session_factory, ingestion_setup):
 def test_missing_queued_job_is_requeued_by_reconciliation(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         counts = _real_service(redis_client).reconcile_queued_outbox()
@@ -1363,12 +1334,11 @@ def test_missing_queued_job_is_requeued_by_reconciliation(
 def test_valid_queued_and_started_jobs_remain_untouched(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
@@ -1402,12 +1372,11 @@ def test_valid_queued_and_started_jobs_remain_untouched(
 def test_terminal_queued_job_reconciliation_dead_letters_linked_rows(
     ciq_session_factory, ingestion_setup, status, error_code
 ) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -1450,11 +1419,10 @@ def test_stopped_callback_dead_letters_linked_rows(ciq_session_factory, ingestio
 def test_wrong_queue_origin_is_rejected_and_dead_lettered(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         other_queue = Queue("other-queue", connection=redis_client)
@@ -1478,13 +1446,12 @@ def test_wrong_queue_origin_is_rejected_and_dead_lettered(
 def test_status_lookup_failure_fails_closed_without_queueing(
     ciq_session_factory, ingestion_setup, monkeypatch
 ) -> None:
-    from redis import Redis
     from rq.job import Job
 
     from ciq.workers.queue import QueueDispatchError
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         dispatcher = RedisWorkflowRunDispatcher(redis_client=redis_client)
@@ -1520,12 +1487,11 @@ def test_status_lookup_failure_fails_closed_without_queueing(
     ],
 )
 def test_existing_job_validation_rejects_mismatches(arg_overrides, expected) -> None:
-    from redis import Redis
     from rq import Queue
 
     from ciq.workers.queue import QueueDispatchError
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     workspace_id = UUID(int=1)
     run_id = UUID(int=2)
@@ -1547,11 +1513,10 @@ def test_existing_job_validation_rejects_mismatches(arg_overrides, expected) -> 
 
 @pytest.mark.parametrize("status_name", ["finished", "failed", "stopped", "canceled"])
 def test_dispatcher_classifies_every_terminal_status(status_name) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     workspace_id = UUID(int=1)
     run_id = UUID(int=2)
@@ -1574,10 +1539,9 @@ def test_dispatcher_classifies_every_terminal_status(status_name) -> None:
 
 
 def test_duplicate_job_error_reconciles_matching_existing_job() -> None:
-    from redis import Redis
     from rq import Queue
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     workspace_id = UUID(int=1)
     run_id = UUID(int=2)
@@ -1594,13 +1558,12 @@ def test_duplicate_job_error_reconciles_matching_existing_job() -> None:
 
 
 def test_duplicate_job_error_with_missing_job_is_unavailable(monkeypatch) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.exceptions import DuplicateJobError
 
     from ciq.workers.queue import QueueDispatchError
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
 
@@ -1620,12 +1583,11 @@ def test_duplicate_job_error_with_missing_job_is_unavailable(monkeypatch) -> Non
 def test_created_unqueued_job_is_promoted_not_falsely_acknowledged(
     ciq_session_factory, ingestion_setup
 ) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -1666,11 +1628,10 @@ def test_created_unqueued_job_is_promoted_not_falsely_acknowledged(
     ["deferred", "ready_to_enqueue", "rate_limited"],
 )
 def test_unsupported_job_statuses_are_not_usable(status_name) -> None:
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     workspace_id = UUID(int=1)
     run_id = UUID(int=2)
@@ -1701,13 +1662,12 @@ def test_scheduler_promotes_scheduled_jobs_and_recovers_after_restart() -> None:
     import time
     from datetime import UTC, datetime, timedelta
 
-    from redis import Redis
     from rq import Queue
     from rq.job import Job, JobStatus
 
     from ciq.workers.worker import start_scheduler, stop_scheduler
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     scheduler = None
     try:
@@ -1756,12 +1716,11 @@ def test_scheduler_promotes_scheduled_jobs_and_recovers_after_restart() -> None:
 def test_scheduled_is_usable_only_with_active_scheduler() -> None:
     from datetime import UTC, datetime, timedelta
 
-    from redis import Redis
     from rq import Queue
 
     from ciq.workers.worker import start_scheduler, stop_scheduler
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     scheduler = None
     workspace_id = UUID(int=1)
@@ -1803,7 +1762,6 @@ def test_scheduled_is_usable_only_with_active_scheduler() -> None:
 def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
     ciq_session_factory, ingestion_setup, monkeypatch
 ) -> None:
-    from redis import Redis
     from rq import Queue, Retry
     from rq.callbacks import Callback
 
@@ -1811,7 +1769,7 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
     from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     scheduler = None
     original_update = WorkflowRunRepository.update_ingestion_status
@@ -1852,7 +1810,6 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
 def test_interval_retry_exhaustion_dead_letters_linked_rows(
     ciq_session_factory, ingestion_setup, monkeypatch
 ) -> None:
-    from redis import Redis
     from rq import Queue, Retry
     from rq.callbacks import Callback
 
@@ -1860,7 +1817,7 @@ def test_interval_retry_exhaustion_dead_letters_linked_rows(
     from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     scheduler = None
     original_update = WorkflowRunRepository.update_ingestion_status
@@ -1899,12 +1856,11 @@ def test_interval_retry_exhaustion_dead_letters_linked_rows(
 
 
 def test_scheduler_election_unique_owner_and_safe_release() -> None:
-    from redis import Redis
     from rq.scheduler import RQScheduler
 
     from ciq.workers.worker import SchedulerSupervisor
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     lock_key = RQScheduler.get_locking_key("ciq-workflow-ingestion")
     first = SchedulerSupervisor(redis_client)
@@ -1946,14 +1902,13 @@ def test_scheduler_supervisor_recovers_after_unexpected_child_death() -> None:
     import time
     from datetime import UTC, datetime, timedelta
 
-    from redis import Redis
     from rq import Queue
     from rq.job import Job, JobStatus
     from rq.scheduler import RQScheduler
 
     from ciq.workers.worker import SchedulerSupervisor
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     supervisor = SchedulerSupervisor(redis_client)
     lock_key = RQScheduler.get_locking_key("ciq-workflow-ingestion")
@@ -1997,12 +1952,11 @@ def test_scheduler_supervisor_recovers_after_unexpected_child_death() -> None:
 
 
 def test_scheduler_supervisor_tolerates_redis_outage_on_ensure() -> None:
-    from redis import Redis
 
     from ciq.workers.worker import SchedulerSupervisor
 
-    redis_client = Redis.from_url(
-        "redis://127.0.0.1:6399/15", socket_connect_timeout=0.2, socket_timeout=0.2
+    redis_client = create_test_redis_client(
+        port=6399, socket_connect_timeout=0.2, socket_timeout=0.2
     )
     supervisor = SchedulerSupervisor(redis_client)
     try:
@@ -2019,10 +1973,8 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
 
     import threading
 
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
-    from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
     import ciq.persistence.uow as uow_module
@@ -2030,22 +1982,14 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
     from ciq.persistence.models import Base
     from ciq.workers.worker import build_worker
 
-    db_name = "ciq_phase3_promotion_race"
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    admin_engine.dispose()
-
-    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    db_name = "ciq_test_phase3_promotion_race"
+    database_url = _create_isolated_test_database(db_name)
+    engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     maker = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         seed_session = maker()
@@ -2140,19 +2084,7 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
         redis_client.flushdb()
         redis_client.close()
         engine.dispose()
-        admin_engine = create_engine(
-            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-            isolation_level="AUTOCOMMIT",
-        )
-        with admin_engine.connect() as conn:
-            conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
-                ),
-                {"name": db_name},
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        admin_engine.dispose()
+        _drop_isolated_test_database(database_url)
 
 
 def test_promoted_created_job_registers_queue_for_rq_discovery(
@@ -2160,7 +2092,6 @@ def test_promoted_created_job_registers_queue_for_rq_discovery(
 ) -> None:
     """Promotion registers the queue in RQ's registry inside the Lua script."""
 
-    from redis import Redis
     from rq import Queue
     from rq.job import Job, JobStatus
 
@@ -2175,7 +2106,7 @@ def test_promoted_created_job_registers_queue_for_rq_discovery(
     assert response.status_code == 202
     run_id = UUID(response.json()["workflow_run_id"])
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -2230,7 +2161,6 @@ def test_concurrent_lua_promotion_of_created_job_is_atomic(
     already present.
     """
 
-    from redis import Redis
     from rq import Queue
     from rq.job import Job, JobStatus
 
@@ -2246,7 +2176,7 @@ def test_concurrent_lua_promotion_of_created_job_is_atomic(
     run_id = UUID(response.json()["workflow_run_id"])
     job_id = f"workflow-run-{run_id}"
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)
@@ -2308,31 +2238,21 @@ def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None
 
     import time
 
-    from redis import Redis
     from rq import Queue
-    from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
     import ciq.persistence.uow as uow_module
     from ciq.integrations.github.workflow_run import parse_workflow_run_completed
     from ciq.persistence.models import Base
 
-    db_name = "ciq_phase3_reconcile_race"
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    admin_engine.dispose()
-
-    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    db_name = "ciq_test_phase3_reconcile_race"
+    database_url = _create_isolated_test_database(db_name)
+    engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     maker = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         seed_session = maker()
@@ -2381,19 +2301,7 @@ def test_two_concurrent_reconcilers_do_not_recover_same_row(monkeypatch) -> None
         redis_client.flushdb()
         redis_client.close()
         engine.dispose()
-        admin_engine = create_engine(
-            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-            isolation_level="AUTOCOMMIT",
-        )
-        with admin_engine.connect() as conn:
-            conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
-                ),
-                {"name": db_name},
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        admin_engine.dispose()
+        _drop_isolated_test_database(database_url)
 
 
 def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypatch) -> None:
@@ -2410,9 +2318,7 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
     7. Linked delivery/run/outbox states are coherent
     8. One worker claim succeeds, no duplicate processing
     """
-    from redis import Redis
     from rq import Queue
-    from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
 
     import ciq.persistence.uow as uow_module
@@ -2422,22 +2328,14 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
     from ciq.workers.queue import RedisWorkflowRunDispatcher
     from ciq.workers.worker import build_worker
 
-    db_name = "ciq_phase3_crash_window"
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        conn.execute(text(f"CREATE DATABASE {db_name}"))
-    admin_engine.dispose()
-
-    engine = create_engine(f"postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/{db_name}")
+    db_name = "ciq_test_phase3_crash_window"
+    database_url = _create_isolated_test_database(db_name)
+    engine = create_engine(database_url)
     Base.metadata.create_all(engine)
     maker = sessionmaker(bind=engine, expire_on_commit=False)
     monkeypatch.setattr(uow_module, "get_session_factory", lambda: maker)
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         # --- Step 1: Seed workspace in the disposable DB ---
@@ -2533,19 +2431,7 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
         redis_client.flushdb()
         redis_client.close()
         engine.dispose()
-        admin_engine = create_engine(
-            "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-            isolation_level="AUTOCOMMIT",
-        )
-        with admin_engine.connect() as conn:
-            conn.execute(
-                text(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :name"
-                ),
-                {"name": db_name},
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-        admin_engine.dispose()
+        _drop_isolated_test_database(database_url)
 
 
 def test_error_code_validation_accepts_numeric_codes() -> None:
@@ -2919,11 +2805,10 @@ def test_reconciliation_terminal_increments_dead_letter_once(
     workspace_id = outbox.workspace_id
     session.close()
 
-    from redis import Redis
     from rq import Queue
     from rq.job import JobStatus
 
-    redis_client = Redis.from_url("redis://127.0.0.1:6379/15")
+    redis_client = create_test_redis_client()
     redis_client.flushdb()
     try:
         queue = Queue("ciq-workflow-ingestion", connection=redis_client)

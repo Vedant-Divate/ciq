@@ -7,7 +7,16 @@
 .env.*
 !.env.example
 .secrets/
+.ssh/
 *.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+id_rsa*
+id_ed25519*
+id_ecdsa*
 
 # Python
 __pycache__/
@@ -16,13 +25,17 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+.hypothesis/
 *.egg-info/
 .coverage
 coverage.xml
 htmlcov/
-
-# Test and coverage output
+.cache/
 .tox/
+.nox/
+build/
+dist/
+target/
 
 # Node / frontend
 node_modules/

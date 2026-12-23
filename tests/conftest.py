@@ -8,13 +8,19 @@ transaction is rolled back after each test.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from redis import Redis
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
 import ciq.persistence.uow as uow_module
@@ -29,50 +35,117 @@ TEST_DATABASE_URL = os.environ.get(
     "CIQ_TEST_DATABASE_URL",
     "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test",
 )
+DEFAULT_TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
+_TEST_DATABASE_NAME_PATTERN = re.compile(r"ciq_test(?:_[a-z0-9]+)*\Z")
+_APPROVED_TEST_REDIS_HOSTS = frozenset({"localhost", "redis", "redis-test", "ciq-redis-test"})
 
 GITHUB_APP_ID = 6009287
 GITHUB_CLIENT_ID = "test-client-id"
 GITHUB_CLIENT_SECRET = "test-client-secret"
 
 
-def _assert_test_database_url(url: str) -> None:
-    """Refuse to run destructive schema operations against a non-test database.
+def _assert_test_database_url(url: str | URL) -> str:
+    """Validate and return a database name using the ``ciq_test[_suffix]`` convention."""
+    try:
+        parsed_url = make_url(url)
+    except (ArgumentError, TypeError, ValueError):
+        raise ValueError("CIQ_TEST_DATABASE_URL is not a valid PostgreSQL URL.") from None
 
-    The test database URL must explicitly name a test database (ciq_test or a
-    database whose name contains "test"). This prevents accidentally dropping
-    tables in a production or development database if CIQ_TEST_DATABASE_URL is
-    misconfigured.
-    """
-
-    lower = url.lower()
-    if "ciq_test" not in lower and "test" not in lower:
+    database_name = parsed_url.database
+    if (
+        parsed_url.get_backend_name() != "postgresql"
+        or parsed_url.query
+        or database_name is None
+        or _TEST_DATABASE_NAME_PATTERN.fullmatch(database_name) is None
+    ):
         raise ValueError(
-            f"CIQ_TEST_DATABASE_URL ({url!r}) does not reference a test "
-            "database. Set it to a ciq_test or similarly named test database "
-            "before running integration tests."
+            "CIQ_TEST_DATABASE_URL must target a PostgreSQL database named "
+            "ciq_test or ciq_test_<lowercase_suffix>, without URL query parameters."
         )
+    return database_name
 
 
 def _ensure_test_database() -> None:
-    """Create the ciq_test database if it does not exist yet."""
+    """Create the configured test database if it does not exist yet."""
 
-    _assert_test_database_url(TEST_DATABASE_URL)
+    database_name = _assert_test_database_url(TEST_DATABASE_URL)
     admin_engine = create_engine(ADMIN_DATABASE_URL, isolation_level="AUTOCOMMIT")
-    with admin_engine.connect() as conn:
-        result = conn.execute(text("SELECT 1 FROM pg_database WHERE datname='ciq_test'"))
-        if result.scalar() is None:
-            conn.execute(text("CREATE DATABASE ciq_test"))
-    admin_engine.dispose()
+    try:
+        with admin_engine.connect() as conn:
+            result = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :database_name"),
+                {"database_name": database_name},
+            )
+            if result.scalar() is None:
+                quoted_name = admin_engine.dialect.identifier_preparer.quote(database_name)
+                conn.exec_driver_sql(f"CREATE DATABASE {quoted_name}")
+    finally:
+        admin_engine.dispose()
+
+
+def _assert_test_redis_url(url: str) -> None:
+    """Validate a non-zero test DB and require a local or explicitly opted-in host."""
+    try:
+        parsed_url = urlsplit(url)
+        hostname = parsed_url.hostname
+    except (AttributeError, ValueError):
+        raise ValueError("CIQ_TEST_REDIS_URL is not a valid Redis URL.") from None
+
+    database_path = parsed_url.path
+    if (
+        parsed_url.scheme not in {"redis", "rediss"}
+        or not hostname
+        or parsed_url.query
+        or parsed_url.fragment
+        or re.fullmatch(r"/[0-9]+", database_path) is None
+        or not any(digit != "0" for digit in database_path[1:])
+    ):
+        raise ValueError(
+            "CIQ_TEST_REDIS_URL must use Redis, specify a numeric, non-zero database index, "
+            "and omit query/fragment overrides."
+        )
+
+    normalized_host = hostname.lower()
+    try:
+        is_loopback = ipaddress.ip_address(normalized_host).is_loopback
+    except ValueError:
+        is_loopback = normalized_host in _APPROVED_TEST_REDIS_HOSTS
+
+    if not is_loopback and os.environ.get("CIQ_ALLOW_REMOTE_TEST_REDIS") != "1":
+        raise ValueError(
+            "CIQ_TEST_REDIS_URL must target an approved local/test host. "
+            "Set CIQ_ALLOW_REMOTE_TEST_REDIS=1 to explicitly allow a remote test Redis host."
+        )
+
+
+def get_test_redis_url() -> str:
+    """Return and validate the shared Redis URL used by integration tests."""
+    url = os.environ.get("CIQ_TEST_REDIS_URL", DEFAULT_TEST_REDIS_URL)
+    _assert_test_redis_url(url)
+    return url
+
+
+def create_test_redis_client(url: str | None = None, **kwargs) -> Redis:
+    """Create a Redis client only after validating its test database and host."""
+    validated_url = get_test_redis_url() if url is None else url
+    _assert_test_redis_url(validated_url)
+    return Redis.from_url(validated_url, **kwargs)
 
 
 @pytest.fixture(scope="session")
 def ciq_test_engine():
     _ensure_test_database()
     engine = create_engine(TEST_DATABASE_URL)
-    Base.metadata.create_all(engine)
-    yield engine
-    Base.metadata.drop_all(engine)
-    engine.dispose()
+    try:
+        _assert_test_database_url(engine.url)
+        Base.metadata.create_all(engine)
+        yield engine
+    finally:
+        try:
+            _assert_test_database_url(engine.url)
+            Base.metadata.drop_all(engine)
+        finally:
+            engine.dispose()
 
 
 @pytest.fixture
