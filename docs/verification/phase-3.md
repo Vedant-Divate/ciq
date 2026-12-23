@@ -538,8 +538,11 @@ Phase 4 has not been started.
 
 ## Final readiness corrections — verification pending
 
-The correction changes below were made after the command results documented
-above. Those earlier results do not verify this correction set.
+Commit `cc372e318ca2385343f06a3fc992b6b34aa60c4f` ("test(ci): harden Phase 3
+test resource validation and cleanup") was committed and pushed to
+`phase-3/workflow-ingestion`. The correction changes below were made after the
+command results documented above. Those earlier results do not verify this
+correction set.
 
 - PostgreSQL test URLs now use SQLAlchemy URL parsing and the explicit
   `ciq_test` / `ciq_test_<lowercase_suffix>` database-name convention.
@@ -556,37 +559,25 @@ above. Those earlier results do not verify this correction set.
   generated/cache artifacts. No image build or container runtime verification
   is claimed.
 
-### Environment and static checks
+### Local checks run for commit `cc372e3`
 
-```text
-$ git diff --check
-warning: in the working copy of '.dockerignore', LF will be replaced by CRLF the next time Git touches it
-warning: in the working copy of 'tests/integration/test_persistence.py', LF will be replaced by CRLF the next time Git touches it
-warning: in the working copy of 'tests/integration/test_tenant_integrity.py', LF will be replaced by CRLF the next time Git touches it
-exit 0
+- 27 URL validation unit tests passed (`tests/unit/test_test_resource_urls.py`).
+- Python compile checks passed on all changed test files.
+- Ruff check passed.
+- Ruff format check passed.
+- Mypy passed for `src/ciq/domain` and `src/ciq/diagnosis`.
+- `git diff --check` exit 0 (only LF/CRLF warnings on working-copy files).
 
-$ wsl --list --verbose
-NAME                 STATE      VERSION
-* Ubuntu             Stopped    2
-  docker-desktop     Stopped    2
+### Checks not run on the latest correction commit
 
-$ docker version --format '{{.Server.Version}}'
-failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine;
-check if the path is correct and if the daemon is running: open
-//./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.
-exit 1
-```
+- Full pytest suite was not run.
+- PostgreSQL/Redis integration tests were not run (no live PostgreSQL or Redis
+  available in this environment).
+- POSIX SpawnWorker test was not run on the latest correction commit.
+- Docker image build and worker Compose runtime checks were not run
+  (Docker daemon unavailable).
 
-The required PostgreSQL/Redis integration tests, POSIX SpawnWorker test, full
-pytest suite, Ruff checks, mypy checks, Docker image build, and worker Compose
-runtime checks were not run. The available WSL distribution is stopped and is
-Ubuntu rather than Debian; the Docker daemon is unavailable. Compose
-configuration validation is not being substituted for runtime verification.
-Static source review found no direct Redis URL construction in integration
-tests: all 57 `flushdb()` call sites use clients created by the shared guarded
-factory. The three remaining `Redis.from_url` references in unit tests are
-mock replacements, not live connections.
-
-No commit was created or pushed because the required verification gate is
-blocked. The correction worktree remains on `phase-3/workflow-ingestion`;
+Linux runtime verification and Docker verification remain outstanding. Earlier
+Phase 3 acceptance results and POSIX runtime evidence recorded above are kept
+intact and are distinguished from tests not repeated on the latest commit.
 Phase 4 has not been started.
