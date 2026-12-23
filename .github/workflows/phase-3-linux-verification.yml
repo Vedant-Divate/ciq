@@ -1,0 +1,179 @@
+name: Phase 3 Linux Verification
+
+on:
+  push:
+    branches: [phase-3/workflow-ingestion]
+  workflow_dispatch:
+
+concurrency:
+  group: phase-3-linux-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-backend-verification:
+    name: Linux backend verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ciq
+          POSTGRES_PASSWORD: ciq-local-only
+          POSTGRES_DB: ciq
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U ciq -d ciq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Sync dependencies from uv.lock (frozen)
+        run: uv sync --frozen
+
+      - name: Run URL validation unit tests
+        env:
+          CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
+          CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+        run: uv run pytest tests/unit/test_test_resource_urls.py -v
+
+      - name: Run full pytest suite
+        env:
+          CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
+          CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+        run: uv run pytest -q
+
+      - name: Ruff check
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy type check
+        run: uv run mypy src/ciq/domain src/ciq/diagnosis
+
+      - name: OpenAPI export check
+        run: uv run python scripts/export_openapi.py --check
+
+      - name: Docker Compose config check
+        run: docker compose config --quiet
+
+  posix-spawn-worker-runtime:
+    name: POSIX SpawnWorker runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ciq
+          POSTGRES_PASSWORD: ciq-local-only
+          POSTGRES_DB: ciq
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U ciq -d ciq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Sync dependencies from uv.lock (frozen)
+        run: uv sync --frozen
+
+      - name: Run POSIX SpawnWorker test
+        env:
+          CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
+          CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+        run: uv run pytest tests/integration/test_workflow_webhook_ingestion.py -k test_posix_spawn_worker_executes_in_child_process -v -s
+
+  non-root-worker-docker-runtime:
+    name: Non-root worker Docker runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start Compose services with worker profile
+        run: docker compose --profile worker up -d --build
+
+      - name: Verify worker container is running
+        run: |
+          docker compose --profile worker ps worker
+          test -n "$(docker compose --profile worker ps -q worker)"
+
+      - name: Verify worker runs as non-root ciq user
+        run: |
+          USER_ID=$(docker compose exec -T worker id -u)
+          USER_NAME=$(docker compose exec -T worker id -un)
+          echo "Worker UID: $USER_ID"
+          echo "Worker user: $USER_NAME"
+          test "$USER_ID" != "0"
+          test "$USER_NAME" = "ciq"
+
+      - name: Run database migrations
+        run: docker compose exec -T worker uv run --no-sync alembic upgrade head
+
+      - name: Verify scheduler and recovery-loop startup
+        run: |
+          sleep 5
+          docker compose logs worker | grep -Ei "scheduler|recovery"
+
+      - name: Stop worker with SIGTERM and 30s grace
+        run: docker compose stop -t 30 worker
+
+      - name: Confirm clean shutdown and no restart loop
+        run: |
+          docker compose ps worker
+          docker compose logs worker | grep -iE "exit|shutdown|graceful|terminat"
+
+      - name: Clean up Compose services
+        if: always()
+        run: docker compose down -v --remove-orphans
