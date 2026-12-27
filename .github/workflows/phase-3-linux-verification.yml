@@ -55,6 +55,9 @@ jobs:
       - name: Sync dependencies from uv.lock (frozen)
         run: uv sync --frozen --python 3.12
 
+      - name: Verify Python version is 3.12
+        run: uv run python -c "import sys; print(sys.version); assert sys.version_info[:2] == (3, 12), f'Expected Python 3.12, got {sys.version}'"
+
       - name: Run URL validation unit tests
         env:
           CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
@@ -71,7 +74,7 @@ jobs:
           CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
           CIQ_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
           CIQ_REDIS_URL: redis://127.0.0.1:6379/15
-        run: uv run pytest -q --faulthandler-timeout=120
+        run: uv run pytest -q
 
       - name: Ruff check
         run: uv run ruff check .
@@ -130,6 +133,9 @@ jobs:
       - name: Sync dependencies from uv.lock (frozen)
         run: uv sync --frozen --python 3.12
 
+      - name: Verify Python version is 3.12
+        run: uv run python -c "import sys; print(sys.version); assert sys.version_info[:2] == (3, 12), f'Expected Python 3.12, got {sys.version}'"
+
       - name: Run POSIX SpawnWorker test
         env:
           CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
@@ -143,29 +149,6 @@ jobs:
     name: Non-root worker Docker runtime
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: ciq
-          POSTGRES_PASSWORD: ciq-local-only
-          POSTGRES_DB: ciq
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U ciq -d ciq"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -175,6 +158,9 @@ jobs:
 
       - name: Build optional worker image
         run: docker compose --profile worker build --build-arg BUILDKIT_INLINE_CACHE=1 worker
+
+      - name: Start Compose database dependencies and wait for health
+        run: docker compose --profile worker up -d postgres redis
 
       - name: Run migrations via temporary worker container (user ciq)
         run: docker compose --profile worker run --rm worker uv run --no-sync alembic upgrade head
