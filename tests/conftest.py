@@ -52,11 +52,8 @@ def _faulthandler_timeout():
     This helps diagnose pytest exit hangs caused by leaked threads
     (e.g., RQ worker heartbeat/pubsub threads, scheduler subprocesses).
     """
-    timer = faulthandler.dump_traceback_later(120)
-    try:
-        yield
-    finally:
-        timer.cancel()
+    faulthandler.dump_traceback_later(120)
+    yield
 
 
 def _assert_test_database_url(url: str | URL) -> str:

@@ -669,8 +669,6 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
         )
         worker = build_worker(connection=redis_client)
         worker.work(burst=True)
-        worker.stop()
-        worker.disconnect()
     finally:
         redis_client.flushdb()
         redis_client.close()
@@ -2104,9 +2102,6 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
 
         worker = build_worker(connection=redis_client)
         worker.work(burst=True)
-        worker.stop()
-        worker.disconnect()
-
         check_session = maker()
         run = _only(check_session, WorkflowRun)
         outbox = _only(check_session, IngestionOutbox)
