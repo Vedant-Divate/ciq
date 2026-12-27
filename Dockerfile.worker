@@ -15,8 +15,9 @@ ENV UV_COMPILE_BYTECODE=1 \
 # and executable by it so uv can compile bytecode and manage the venv.
 RUN groupadd -r ciq && useradd -r -g ciq -d /app -s /bin/sh ciq
 
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md alembic.ini ./
 COPY src ./src
+COPY migrations ./migrations
 
 # Install locked dependencies into the project venv. The cache dir and
 # installed packages are owned by ciq so the worker can read them at runtime.

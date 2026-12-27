@@ -53,13 +53,15 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Sync dependencies from uv.lock (frozen)
-        run: uv sync --frozen
+        run: uv sync --frozen --python 3.12
 
       - name: Run URL validation unit tests
         env:
           CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
           CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
           CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+          CIQ_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_REDIS_URL: redis://127.0.0.1:6379/15
         run: uv run pytest tests/unit/test_test_resource_urls.py -v
 
       - name: Run full pytest suite
@@ -67,7 +69,9 @@ jobs:
           CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
           CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
           CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
-        run: uv run pytest -q
+          CIQ_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_REDIS_URL: redis://127.0.0.1:6379/15
+        run: uv run pytest -q --faulthandler-timeout=120
 
       - name: Ruff check
         run: uv run ruff check .
@@ -124,25 +128,59 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Sync dependencies from uv.lock (frozen)
-        run: uv sync --frozen
+        run: uv sync --frozen --python 3.12
 
       - name: Run POSIX SpawnWorker test
         env:
           CIQ_TEST_ADMIN_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq
           CIQ_TEST_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
           CIQ_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+          CIQ_DATABASE_URL: postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test
+          CIQ_REDIS_URL: redis://127.0.0.1:6379/15
         run: uv run pytest tests/integration/test_workflow_webhook_ingestion.py -k test_posix_spawn_worker_executes_in_child_process -v -s
 
   non-root-worker-docker-runtime:
     name: Non-root worker Docker runtime
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ciq
+          POSTGRES_PASSWORD: ciq-local-only
+          POSTGRES_DB: ciq
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U ciq -d ciq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Start Compose services with worker profile
-        run: docker compose --profile worker up -d --build
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Build optional worker image
+        run: docker compose --profile worker build --build-arg BUILDKIT_INLINE_CACHE=1 worker
+
+      - name: Run migrations via temporary worker container (user ciq)
+        run: docker compose --profile worker run --rm worker uv run --no-sync alembic upgrade head
+
+      - name: Start worker service
+        run: docker compose --profile worker up -d worker
 
       - name: Verify worker container is running
         run: |
@@ -157,9 +195,6 @@ jobs:
           echo "Worker user: $USER_NAME"
           test "$USER_ID" != "0"
           test "$USER_NAME" = "ciq"
-
-      - name: Run database migrations
-        run: docker compose exec -T worker uv run --no-sync alembic upgrade head
 
       - name: Verify scheduler and recovery-loop startup
         run: |
@@ -176,4 +211,4 @@ jobs:
 
       - name: Clean up Compose services
         if: always()
-        run: docker compose down -v --remove-orphans
+        run: docker compose --profile worker down -v --remove-orphans

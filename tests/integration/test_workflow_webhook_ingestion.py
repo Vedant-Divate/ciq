@@ -1956,7 +1956,7 @@ def test_scheduler_supervisor_tolerates_redis_outage_on_ensure() -> None:
     from ciq.workers.worker import SchedulerSupervisor
 
     redis_client = create_test_redis_client(
-        port=6399, socket_connect_timeout=0.2, socket_timeout=0.2
+        "redis://127.0.0.1:6399/15", socket_connect_timeout=0.2, socket_timeout=0.2
     )
     supervisor = SchedulerSupervisor(redis_client)
     try:
@@ -1964,6 +1964,35 @@ def test_scheduler_supervisor_tolerates_redis_outage_on_ensure() -> None:
         assert supervisor.scheduler is None
     finally:
         redis_client.close()
+
+
+def test_redis_outage_client_targets_port_6399() -> None:
+    """The outage test client must target port 6399, not the default Redis port."""
+    from ciq.workers.worker import SchedulerSupervisor
+
+    client = create_test_redis_client(
+        "redis://127.0.0.1:6399/15", socket_connect_timeout=0.2, socket_timeout=0.2
+    )
+    try:
+        # Verify the client is actually configured for port 6399 by checking
+        # its connection pool kwargs. A wrong port would mean the test targets
+        # the default Redis (6379) instead of the isolated outage port (6399).
+        pool = client.connection_pool
+        assert pool.connection_kwargs["port"] == 6399, (
+            f"Expected port 6399, got {pool.connection_kwargs['port']}"
+        )
+        assert pool.connection_kwargs["db"] == 15
+
+        # The outage test must not be able to connect (nothing on 6399), so
+        # supervisor.ensure() returns False without starting a scheduler.
+        supervisor = SchedulerSupervisor(client)
+        try:
+            assert supervisor.ensure() is False
+            assert supervisor.scheduler is None
+        finally:
+            supervisor.stop()
+    finally:
+        client.close()
 
 
 def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
