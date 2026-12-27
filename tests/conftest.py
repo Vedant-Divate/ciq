@@ -8,6 +8,7 @@ transaction is rolled back after each test.
 
 from __future__ import annotations
 
+import faulthandler
 import ipaddress
 import os
 import re
@@ -42,6 +43,20 @@ _APPROVED_TEST_REDIS_HOSTS = frozenset({"localhost", "redis", "redis-test", "ciq
 GITHUB_APP_ID = 6009287
 GITHUB_CLIENT_ID = "test-client-id"
 GITHUB_CLIENT_SECRET = "test-client-secret"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _faulthandler_timeout():
+    """Dump traceback of all threads if the test session hangs for 120s.
+
+    This helps diagnose pytest exit hangs caused by leaked threads
+    (e.g., RQ worker heartbeat/pubsub threads, scheduler subprocesses).
+    """
+    timer = faulthandler.dump_traceback_later(120)
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def _assert_test_database_url(url: str | URL) -> str:
