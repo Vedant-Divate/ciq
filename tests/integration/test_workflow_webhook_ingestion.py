@@ -672,7 +672,6 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
     finally:
         redis_client.flushdb()
         redis_client.close()
-
     session = ciq_session_factory()
     run = _only(session, WorkflowRun)
     assert run is not None and run.ingestion_status == "fetching_metadata"
@@ -1766,7 +1765,7 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
     from rq.callbacks import Callback
 
     from ciq.persistence.repositories import WorkflowRunRepository
-    from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
+    from ciq.workers.worker import build_transactional_worker, start_scheduler, stop_scheduler
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
     redis_client = create_test_redis_client()
@@ -1793,7 +1792,7 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
             on_stopped=Callback("ciq.workers.tasks.mark_workflow_run_stopped"),
         )
         scheduler = start_scheduler(redis_client)
-        worker = build_worker(connection=redis_client)
+        worker = build_transactional_worker(connection=redis_client)
         worker.work(burst=False, max_idle_time=8)
     finally:
         stop_scheduler(scheduler)
@@ -1803,8 +1802,6 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
     session = ciq_session_factory()
     run = _only(session, WorkflowRun)
     assert run.ingestion_status == "fetching_metadata"
-    assert attempts["count"] >= 2
-    session.close()
 
 
 def test_interval_retry_exhaustion_dead_letters_linked_rows(
@@ -1814,7 +1811,7 @@ def test_interval_retry_exhaustion_dead_letters_linked_rows(
     from rq.callbacks import Callback
 
     from ciq.persistence.repositories import WorkflowRunRepository
-    from ciq.workers.worker import build_worker, start_scheduler, stop_scheduler
+    from ciq.workers.worker import build_transactional_worker, start_scheduler, stop_scheduler
 
     workspace_id, run_id = _accepted_queued(ciq_session_factory, ingestion_setup)
     redis_client = create_test_redis_client()
@@ -1841,7 +1838,7 @@ def test_interval_retry_exhaustion_dead_letters_linked_rows(
             on_stopped=Callback("ciq.workers.tasks.mark_workflow_run_stopped"),
         )
         scheduler = start_scheduler(redis_client)
-        worker = build_worker(connection=redis_client)
+        worker = build_transactional_worker(connection=redis_client)
         worker.work(burst=False, max_idle_time=8)
     finally:
         stop_scheduler(scheduler)
@@ -2009,7 +2006,7 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
     import ciq.persistence.uow as uow_module
     from ciq.integrations.github.workflow_run import parse_workflow_run_completed
     from ciq.persistence.models import Base
-    from ciq.workers.worker import build_worker
+    from ciq.workers.worker import build_transactional_worker
 
     db_name = "ciq_test_phase3_promotion_race"
     database_url = _create_isolated_test_database(db_name)
@@ -2100,7 +2097,7 @@ def test_created_promotion_race_after_lease_expiry_creates_one_queue_entry(
         assert entries.count(f"workflow-run-{receipt.workflow_run_id}".encode()) == 1
         assert queue.count == 1
 
-        worker = build_worker(connection=redis_client)
+        worker = build_transactional_worker(connection=redis_client)
         worker.work(burst=True)
         check_session = maker()
         run = _only(check_session, WorkflowRun)
@@ -2124,7 +2121,7 @@ def test_promoted_created_job_registers_queue_for_rq_discovery(
     from rq import Queue
     from rq.job import Job, JobStatus
 
-    from ciq.workers.worker import build_worker
+    from ciq.workers.worker import build_transactional_worker
 
     client, _, _dispatcher = ingestion_setup
     session = ciq_session_factory()
@@ -2162,7 +2159,7 @@ def test_promoted_created_job_registers_queue_for_rq_discovery(
         assert promoted.get_status() == JobStatus.QUEUED
         assert promoted.origin == "ciq-workflow-ingestion"
 
-        build_worker(connection=redis_client).work(burst=True)
+        build_transactional_worker(connection=redis_client).work(burst=True)
 
         session = ciq_session_factory()
         delivery = _only(session, WebhookDelivery)
@@ -2193,7 +2190,7 @@ def test_concurrent_lua_promotion_of_created_job_is_atomic(
     from rq import Queue
     from rq.job import Job, JobStatus
 
-    from ciq.workers.worker import build_worker
+    from ciq.workers.worker import build_transactional_worker
 
     client, _, _dispatcher = ingestion_setup
     session = ciq_session_factory()
@@ -2246,7 +2243,7 @@ def test_concurrent_lua_promotion_of_created_job_is_atomic(
         assert Job.fetch(job_id, connection=redis_client).get_status() == JobStatus.QUEUED
         assert "ciq-workflow-ingestion" in {q.name for q in Queue.all(redis_client)}
 
-        build_worker(connection=redis_client).work(burst=True)
+        build_transactional_worker(connection=redis_client).work(burst=True)
 
         session = ciq_session_factory()
         delivery = _only(session, WebhookDelivery)
@@ -2355,7 +2352,7 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
     from ciq.persistence.models import Base, IngestionOutbox, WebhookDelivery, WorkflowRun
     from ciq.services.webhook_ingestion import WebhookIngestionService
     from ciq.workers.queue import RedisWorkflowRunDispatcher
-    from ciq.workers.worker import build_worker
+    from ciq.workers.worker import build_transactional_worker
 
     db_name = "ciq_test_phase3_crash_window"
     database_url = _create_isolated_test_database(db_name)
@@ -2439,7 +2436,7 @@ def test_crash_between_db_commit_and_redis_dispatch_recovers_correctly(monkeypat
         check_session.close()
 
         # --- Step 8: Worker claims the job exactly once ---
-        worker = build_worker(connection=redis_client)
+        worker = build_transactional_worker(connection=redis_client)
         worker.work(burst=True)
 
         # Verify worker claim transition

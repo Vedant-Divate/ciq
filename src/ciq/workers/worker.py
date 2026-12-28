@@ -76,6 +76,24 @@ def build_worker(
     return selected([queue], connection=redis_client, name="ciq-workflow-ingestion")
 
 
+def build_transactional_worker(connection: Redis | None = None) -> Worker:
+    """Build an RQ worker that runs in-process (SimpleWorker) for transactional tests.
+
+    Unlike build_worker (which selects SpawnWorker on POSIX), this always uses
+    SimpleWorker so the worker runs in the same process as the test. This is
+    essential for tests that rely on transactional fixtures with uncommitted
+    PostgreSQL data, since SpawnWorker spawns a child process that cannot see
+    uncommitted changes made within an outer transaction's savepoint.
+
+    Production code should use build_worker() which selects SpawnWorker on POSIX
+    for proper process isolation. This helper is test-only.
+    """
+    settings = get_settings()
+    redis_client = connection or Redis.from_url(settings.redis_url, socket_connect_timeout=2)
+    queue = Queue(settings.worker_queue_name, connection=redis_client)
+    return SimpleWorker([queue], connection=redis_client, name="ciq-workflow-ingestion")
+
+
 def _start_scheduler_process(scheduler: RQScheduler) -> None:
     """Start an elected scheduler in a spawned process (never via fork).
 
@@ -282,6 +300,10 @@ def main() -> None:
             )
     finally:
         supervisor.stop()
+        logger.info(
+            "worker_shutdown_complete",
+            extra={"worker": "ciq-workflow-ingestion"},
+        )
         connection.close()
 
 
