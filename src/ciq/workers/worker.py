@@ -277,6 +277,8 @@ def main() -> None:
     settings = get_settings()
     connection = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
     supervisor = SchedulerSupervisor(connection)
+    recovery_thread: threading.Thread | None = None
+    shutdown_incomplete = False
     try:
         # Elect/start the scheduler before any thread exists. Its process is
         # spawned (never forked), and the recovery loop supervises it from
@@ -298,13 +300,26 @@ def main() -> None:
             recovery_thread.join(
                 timeout=max(1.0, settings.webhook_outbox_poll_interval_seconds + 1)
             )
+            if recovery_thread.is_alive():
+                shutdown_incomplete = True
+                logger.error(
+                    "worker_shutdown_incomplete component=recovery_thread still_alive=True",
+                    extra={"worker": "ciq-workflow-ingestion"},
+                )
     finally:
+        # Scheduler cleanup and the Redis connection must finish before any
+        # successful-shutdown signal. If either raises, the completion log
+        # below is never reached.
         supervisor.stop()
+        connection.close()
+        if shutdown_incomplete:
+            raise RuntimeError(
+                "worker shutdown incomplete: recovery thread still alive after join timeout"
+            )
         logger.info(
             "worker_shutdown_complete",
             extra={"worker": "ciq-workflow-ingestion"},
         )
-        connection.close()
 
 
 if __name__ == "__main__":

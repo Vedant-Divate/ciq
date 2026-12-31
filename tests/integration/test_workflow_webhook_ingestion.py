@@ -645,9 +645,9 @@ def test_worker_dead_letter_callback_marks_terminal_state(
 
 
 def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) -> None:
-    from rq import Queue
+    from rq import Queue, SimpleWorker
 
-    from ciq.workers.worker import build_worker
+    from ciq.workers.worker import build_transactional_worker
 
     client, _, _dispatcher = ingestion_setup
     session = ciq_session_factory()
@@ -667,7 +667,11 @@ def test_real_rq_worker_claims_queued_run(ciq_session_factory, ingestion_setup) 
             args=(str(workspace_id), str(run_id)),
             job_id=f"workflow-run-{run_id}",
         )
-        worker = build_worker(connection=redis_client)
+        # Transactional fixture data is uncommitted, so this test must run
+        # in-process via SimpleWorker; the real SpawnWorker path is covered
+        # separately by test_posix_spawn_worker_executes_in_child_process.
+        worker = build_transactional_worker(connection=redis_client)
+        assert type(worker) is SimpleWorker
         worker.work(burst=True)
     finally:
         redis_client.flushdb()
@@ -1802,6 +1806,8 @@ def test_interval_retry_is_promoted_by_scheduler_and_then_claims(
     session = ciq_session_factory()
     run = _only(session, WorkflowRun)
     assert run.ingestion_status == "fetching_metadata"
+    assert attempts["count"] >= 2
+    session.close()
 
 
 def test_interval_retry_exhaustion_dead_letters_linked_rows(

@@ -188,12 +188,31 @@ jobs:
           docker compose logs worker | grep -Ei "scheduler|recovery"
 
       - name: Stop worker with SIGTERM and 30s grace
-        run: docker compose stop -t 30 worker
+        run: docker compose --profile worker stop -t 30 worker
+
+      - name: Assert stopped worker container state
+        run: |
+          CONTAINER_ID=$(docker compose --profile worker ps --all --quiet worker)
+          echo "Worker container ID: $CONTAINER_ID"
+          test -n "$CONTAINER_ID"
+          STATUS=$(docker inspect --format '{{.State.Status}}' "$CONTAINER_ID")
+          EXIT_CODE=$(docker inspect --format '{{.State.ExitCode}}' "$CONTAINER_ID")
+          OOM_KILLED=$(docker inspect --format '{{.State.OOMKilled}}' "$CONTAINER_ID")
+          RESTART_COUNT=$(docker inspect --format '{{.RestartCount}}' "$CONTAINER_ID")
+          echo "State.Status: $STATUS"
+          echo "State.ExitCode: $EXIT_CODE"
+          echo "State.OOMKilled: $OOM_KILLED"
+          echo "RestartCount: $RESTART_COUNT"
+          docker compose --profile worker ps --all worker
+          test "$STATUS" = "exited"
+          test "$EXIT_CODE" = "0"
+          test "$OOM_KILLED" = "false"
+          test "$RESTART_COUNT" = "0"
 
       - name: Confirm clean shutdown and no restart loop
         run: |
-          docker compose ps worker
-          docker compose logs worker | grep -iE "exit|shutdown|graceful|terminat"
+          docker compose --profile worker ps --all worker
+          docker compose --profile worker logs worker | grep -iE "worker_shutdown_complete|exit|shutdown|graceful|terminat"
 
       - name: Clean up Compose services
         if: always()
