@@ -351,7 +351,7 @@ def test_webhook_accepts_a_valid_signature(api: TestClient) -> None:
 
 
 def test_webhook_ignores_unsupported_events(api: TestClient) -> None:
-    payload = json.dumps({"action": "completed", "workflow_run": {"id": 1}}).encode()
+    payload = json.dumps({"action": "requested", "workflow_run": {"id": 1}}).encode()
     signature = hmac.new(WEBHOOK_SECRET.encode(), payload, hashlib.sha256).hexdigest()
 
     response = api.post(

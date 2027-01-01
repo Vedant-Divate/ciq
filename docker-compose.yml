@@ -29,6 +29,24 @@ services:
       retries: 12
       start_period: 5s
 
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    profiles: ["worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      CIQ_DATABASE_URL: postgresql+psycopg://${CIQ_POSTGRES_USER:-ciq}:${CIQ_POSTGRES_PASSWORD:-ciq-local-only}@postgres:5432/${CIQ_POSTGRES_DB:-ciq}
+      CIQ_REDIS_URL: redis://redis:6379/0
+    command: ["uv", "run", "--no-sync", "python", "-m", "ciq.workers.worker"]
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+
 volumes:
   ciq_postgres_data:
   ciq_redis_data:

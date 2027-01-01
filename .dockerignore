@@ -1,0 +1,51 @@
+# Git
+.git/
+.gitignore
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+.secrets/
+.ssh/
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+id_rsa*
+id_ed25519*
+id_ecdsa*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+*.egg-info/
+.coverage
+coverage.xml
+htmlcov/
+.cache/
+.tox/
+.nox/
+build/
+dist/
+target/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.next/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/

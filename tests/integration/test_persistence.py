@@ -13,38 +13,33 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ciq.persistence.models import Base
 from ciq.persistence.uow import UnitOfWork
-
-# Use a dedicated test database on the same local PostgreSQL instance.
-TEST_DATABASE_URL = "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq_test"
-
-
-def _ensure_test_database() -> None:
-    """Create ciq_test database if it does not exist."""
-    admin_engine = create_engine(
-        "postgresql+psycopg://ciq:ciq-local-only@127.0.0.1:55432/ciq",
-        isolation_level="AUTOCOMMIT",
-    )
-    with admin_engine.connect() as conn:
-        result = conn.execute(text("SELECT 1 FROM pg_database WHERE datname='ciq_test'"))
-        if result.scalar() is None:
-            conn.execute(text("CREATE DATABASE ciq_test"))
-    admin_engine.dispose()
+from conftest import (
+    TEST_DATABASE_URL,
+    _assert_test_database_url,
+    _ensure_test_database,
+)
 
 
 @pytest.fixture(scope="session")
 def test_engine():
     _ensure_test_database()
     engine = create_engine(TEST_DATABASE_URL)
-    Base.metadata.create_all(engine)
-    yield engine
-    Base.metadata.drop_all(engine)
-    engine.dispose()
+    try:
+        _assert_test_database_url(engine.url)
+        Base.metadata.create_all(engine)
+        yield engine
+    finally:
+        try:
+            _assert_test_database_url(engine.url)
+            Base.metadata.drop_all(engine)
+        finally:
+            engine.dispose()
 
 
 @pytest.fixture
