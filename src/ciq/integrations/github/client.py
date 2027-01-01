@@ -39,6 +39,24 @@ class GitHubClientError(RuntimeError):
 class GitHubRateLimited(GitHubClientError):
     """Raised when GitHub rate limits the request (429 or rate-limit headers)."""
 
+    def __init__(self, message: str = "", *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        #: Seconds until the caller may retry, from ``Retry-After`` when the
+        #: API provides one. Never derived from response body text.
+        self.retry_after = retry_after
+
+
+class GitHubOversizedResponse(GitHubClientError):
+    """Raised when a GitHub response exceeds the configured byte cap."""
+
+
+class GitHubInvalidRedirect(GitHubClientError):
+    """Raised when a log-download redirect is missing or unsafe to follow."""
+
+
+class GitHubMalformedResponse(GitHubClientError):
+    """Raised when a GitHub response body cannot be decoded as expected."""
+
 
 class GitHubNotFound(GitHubClientError):
     """Raised when a requested GitHub resource does not exist (404)."""
@@ -121,18 +139,54 @@ def validate_token_expiries(
     return None, None
 
 
+def _parse_retry_after(response: httpx.Response) -> float | None:
+    """Parse a ``Retry-After`` header (delta-seconds or HTTP-date), safely."""
+
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return float(min(int(raw), 86_400))
+    try:
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, min((when - datetime.now(UTC)).total_seconds(), 86_400.0))
+
+
+def _is_rate_limited(response: httpx.Response) -> bool:
+    if response.status_code == 429:
+        return True
+    if response.status_code == 403:
+        if "Retry-After" in response.headers:
+            return True
+        if response.headers.get("x-ratelimit-remaining", "").strip() == "0":
+            return True
+    return False
+
+
 def _raise_for_status(response: httpx.Response, context: str) -> None:
     """Map a GitHub HTTP response onto the CIQ client error hierarchy."""
 
     status = response.status_code
     if status < 400:
         return
+    if _is_rate_limited(response):
+        raise GitHubRateLimited(
+            f"{context}: rate limited ({status})",
+            retry_after=_parse_retry_after(response),
+        )
     if status == 404:
         raise GitHubNotFound(f"{context}: not found (404)")
     if status in (401, 403):
         raise GitHubUnauthorized(f"{context}: rejected by GitHub ({status})")
-    if status == 429:
-        raise GitHubRateLimited(f"{context}: rate limited (429)")
     if status >= 500:
         raise GitHubTransientError(f"{context}: GitHub server error ({status})")
     raise GitHubClientError(f"{context}: unexpected GitHub status ({status})")
@@ -151,13 +205,18 @@ class GitHubAppClient:
         app_id: int,
         private_key_pem: bytes,
         transport: httpx.BaseTransport | None = None,
+        *,
+        timeout: float = 30.0,
+        base_url: str = GITHUB_API_BASE_URL,
     ) -> None:
         self._app_id = app_id
         self._private_key = serialization.load_pem_private_key(private_key_pem, password=None)
         self._owns_client = transport is None
+        self._transport = transport
+        self._timeout = timeout
         self._client = httpx.Client(
-            base_url=GITHUB_API_BASE_URL,
-            timeout=30.0,
+            base_url=base_url,
+            timeout=timeout,
             headers={
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "CIQ",
@@ -246,6 +305,137 @@ class GitHubAppClient:
             url = response.links.get("next", {}).get("url")
         return repositories
 
+    # -- bounded Actions reads (Phase 4) -----------------------------------
+    #
+    # Paths are built by CIQ from validated numeric IDs and database-stored
+    # owner/repo names (URL-quoted by the caller-facing helpers in
+    # ``ciq.integrations.github.actions``). Response bodies are read with a
+    # hard streaming byte cap; ``Content-Length`` is never trusted.
+
+    def _get_json_bounded(
+        self, path: str, *, token: str, max_bytes: int, context: str
+    ) -> dict[str, Any]:
+        try:
+            with self._client.stream(
+                "GET", path, headers=self._headers(token), follow_redirects=False
+            ) as response:
+                _raise_for_status(response, context)
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise GitHubOversizedResponse(
+                            f"{context}: response exceeded {max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+        except httpx.TransportError as exc:
+            raise GitHubTransientError(f"{context}: transport failure") from exc
+        try:
+            payload = json.loads(b"".join(chunks).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise GitHubMalformedResponse(f"{context}: invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise GitHubMalformedResponse(f"{context}: JSON body is not an object")
+        return payload
+
+    def get_workflow_run(
+        self, *, token: str, owner: str, repo: str, run_id: int, max_bytes: int
+    ) -> dict[str, Any]:
+        """Fetch one workflow run by validated IDs (no payload URLs trusted)."""
+
+        path = f"/repos/{owner}/{repo}/actions/runs/{run_id}"
+        return self._get_json_bounded(
+            path, token=token, max_bytes=max_bytes, context="GET workflow run"
+        )
+
+    def list_workflow_run_jobs_page(
+        self,
+        *,
+        token: str,
+        owner: str,
+        repo: str,
+        run_id: int,
+        attempt: int,
+        page: int,
+        per_page: int,
+        max_bytes: int,
+    ) -> dict[str, Any]:
+        """Fetch one jobs page for a run attempt using CIQ-built pagination."""
+
+        path = (
+            f"/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+            f"?per_page={per_page}&page={page}"
+        )
+        return self._get_json_bounded(
+            path, token=token, max_bytes=max_bytes, context="GET workflow run jobs"
+        )
+
+    def get_job_logs_redirect(self, *, token: str, owner: str, repo: str, job_id: int) -> str:
+        """Return the short-lived signed log URL for a job, without using it.
+
+        The URL is returned to the caller for an immediate bounded download
+        only; callers must never persist or log it. Validation of the URL
+        shape happens here and again at download time.
+        """
+
+        from ciq.integrations.github.actions import validate_signed_log_url
+
+        path = f"/repos/{owner}/{repo}/actions/jobs/{job_id}/logs"
+        try:
+            with self._client.stream(
+                "GET", path, headers=self._headers(token), follow_redirects=False
+            ) as response:
+                _raise_for_status(response, "GET job logs")
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    raise GitHubInvalidRedirect(
+                        f"GET job logs: expected redirect, got {response.status_code}"
+                    )
+                location = response.headers.get("Location", "")
+        except httpx.TransportError as exc:
+            raise GitHubTransientError("GET job logs: transport failure") from exc
+        return validate_signed_log_url(location)
+
+    def download_signed_archive(
+        self, url: str, *, max_bytes: int, timeout: float | None = None
+    ) -> bytes:
+        """Download a signed log archive with a hard streaming byte cap.
+
+        A fresh client is used so no ``Authorization`` header (or any other
+        credential) can leak to the signed-URL host. Redirects are not
+        followed: the signed URL itself must answer 200.
+        """
+
+        from ciq.integrations.github.actions import validate_signed_log_url
+
+        safe_url = validate_signed_log_url(url)
+        try:
+            with (
+                httpx.Client(
+                    timeout=self._timeout if timeout is None else timeout,
+                    follow_redirects=False,
+                    transport=self._transport,
+                ) as client,
+                client.stream("GET", safe_url) as response,
+            ):
+                _raise_for_status(response, "Download job logs")
+                if response.status_code != 200:
+                    raise GitHubInvalidRedirect(
+                        f"Download job logs: unexpected status {response.status_code}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise GitHubOversizedResponse(
+                            f"Download job logs: archive exceeded {max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+        except httpx.TransportError as exc:
+            raise GitHubTransientError("Download job logs: transport failure") from exc
+        return b"".join(chunks)
+
 
 class GitHubUserClient:
     """Authenticated client for GitHub App user authorization.
@@ -327,8 +517,13 @@ class GitHubClient:
         client_secret: str,
         api_transport: httpx.BaseTransport | None = None,
         oauth_transport: httpx.BaseTransport | None = None,
+        *,
+        base_url: str = GITHUB_API_BASE_URL,
+        timeout: float = 30.0,
     ) -> None:
-        self._app_client = GitHubAppClient(app_id, private_key_pem, transport=api_transport)
+        self._app_client = GitHubAppClient(
+            app_id, private_key_pem, transport=api_transport, timeout=timeout, base_url=base_url
+        )
         self._client_id = client_id
         self._client_secret = client_secret
         self._api_transport = api_transport
@@ -449,4 +644,6 @@ class GitHubClient:
             private_key_pem=private_key_pem,
             client_id=settings.github_client_id,
             client_secret=settings.github_client_secret,
+            base_url=settings.github_api_base_url,
+            timeout=settings.github_request_timeout_seconds,
         )

@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     github_api_version: str = "2022-11-28"
+    #: Base URL for GitHub REST calls. HTTPS only, except loopback HTTP for
+    #: local test doubles (validated in the Actions client).
+    github_api_base_url: str = "https://api.github.com"
+    github_request_timeout_seconds: float = 20.0
+    github_metadata_max_bytes: int = 2_000_000
 
     # GitHub App (read-only). Real values live in .env.local / secret manager;
     # never committed.
@@ -55,6 +60,18 @@ class Settings(BaseSettings):
 
     # Ingestion safety limits (Phase 2 uses the webhook body cap).
     max_webhook_bytes: int = 1_048_576
+
+    # Phase 4 bounded collection (PROJECT.md §8.2/§17.1; see ADR-0011).
+    collection_max_jobs: int = 100
+    collection_max_job_logs: int = 10
+    max_log_archive_bytes: int = 25_000_000
+    max_log_decompressed_bytes: int = 50_000_000
+    max_log_member_bytes: int = 10_000_000
+    max_log_archive_entries: int = 200
+    max_log_compression_ratio: float = 100.0
+    max_log_excerpt_chars: int = 12_000
+    max_evidence_chunks_per_job: int = 20
+    log_retention_days: int = 90
 
     # Redis/RQ workflow-ingestion dispatch.
     worker_queue_name: str = "ciq-workflow-ingestion"
